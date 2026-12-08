@@ -13,7 +13,8 @@ import type { Participant } from "./types";
 export function getDeviceIcon(name: string, type?: string): LucideIcon {
   const n = (name || "").toLowerCase();
 
-  if (n.includes("iphone") || n.includes("android") || n.includes("ipad") || n.includes("phone")) return Smartphone;
+  if (type === "tablet" || n.includes("ipad") || n.includes("tablet")) return Tablet;
+  if (/\b(iphone|android|phone|pixel|samsung|galaxy|sm-[a-z]\d[a-z0-9-]*|oneplus|redmi|poco|oppo|vivo|realme|motorola|moto|huawei|honor|nokia|xperia|zenfone|nothing phone|tecno|infinix)\b/.test(n)) return Smartphone;
   if (n.includes("mac") || n.includes("windows") || n.includes("linux") || n.includes("laptop")) return Laptop;
 
   switch (type) {

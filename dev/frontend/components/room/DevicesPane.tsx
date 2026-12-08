@@ -3,7 +3,7 @@
 import { useRef, useState, useEffect, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
-  Volume2, Loader2, Activity, UserPlus, ChevronDown
+  Volume2, VolumeX, Loader2, Activity, UserPlus, ChevronDown, Radio, Speaker
 } from "lucide-react";
 import type { Participant } from "../../lib/types";
 import { devicesApi, type Device, getDeviceId } from "../../lib/api";
@@ -22,6 +22,10 @@ interface DevicesPaneProps {
   isPlaying?: boolean;
   deviceSyncProgress: Record<string, number>;
   onVolumeChange?: (socketId: string, volume: number) => void;
+  playOnThisDevice?: boolean;
+  onTogglePlayOnThisDevice?: (enabled: boolean) => void;
+  localOnlyMode?: boolean;
+  onToggleLocalOnlyMode?: (enabled: boolean) => void;
 }
 
 /**
@@ -226,11 +230,13 @@ function ParticipantRow({
     }
   };
 
-  const isBufferingActive = isPlaying && !p.isReady && !p.isBlocked;
+  const isBufferingActive = isPlaying && !p.isReady && !p.isBlocked && !p.isMuted;
   const isSyncingActive = syncProgress > 0 && syncProgress < 100;
 
   let statusText = "Connected & Ready";
-  if (p.isBlocked) {
+  if (p.isMuted) {
+    statusText = "Not playing on this device";
+  } else if (p.isBlocked) {
     statusText = "Blocked (Audio Unlock Required)";
   } else if (isSyncingActive) {
     statusText = `Syncing… ${syncProgress}%`;
@@ -442,6 +448,8 @@ interface UserGroup {
 export function DevicesPane({
   participants, mySocketId, hostId, myUserId, isHost, isPlaying = false,
   deviceSyncProgress, onVolumeChange,
+  playOnThisDevice = true, onTogglePlayOnThisDevice,
+  localOnlyMode = false, onToggleLocalOnlyMode,
 }: DevicesPaneProps) {
   const [accountDevices, setAccountDevices] = useState<Device[]>([]);
 
@@ -583,8 +591,78 @@ export function DevicesPane({
 
         <div className="flex items-center gap-1.5 text-[10px] font-mono font-bold animate-pulse text-ok-700 dark:text-ok-400">
           {/* <span className="w-1.5 h-1.5 rounded-full bg-ok-400" /> */}
-          <span>{participants.length} online</span>
+          <span>{localOnlyMode ? "Local mode — room disconnected" : `${participants.length} online`}</span>
         </div>
+
+        {(onTogglePlayOnThisDevice || onToggleLocalOnlyMode) && (
+          <div className="space-y-1.5 pt-1">
+            {onTogglePlayOnThisDevice && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={playOnThisDevice}
+                onClick={() => onTogglePlayOnThisDevice(!playOnThisDevice)}
+                className={cn(
+                  "w-full flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left transition-all cursor-pointer",
+                  playOnThisDevice
+                    ? "border-ok-500/30 bg-ok-500/[0.07]"
+                    : "border-warn-500/35 bg-warn-500/[0.08]"
+                )}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {playOnThisDevice ? (
+                    <Speaker className="w-3.5 h-3.5 text-ok-700 dark:text-ok-400 shrink-0" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5 text-warn-700 dark:text-warn-400 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-foreground truncate">Play on this device</div>
+                    <div className="text-[10px] text-foreground/55 truncate">
+                      {playOnThisDevice ? "Audio playing here" : "Muted locally — room stays synced"}
+                    </div>
+                  </div>
+                </div>
+                <span className={cn(
+                  "inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors",
+                  playOnThisDevice ? "bg-ok-500 justify-end" : "bg-foreground/20 justify-start"
+                )}>
+                  <span className="h-4 w-4 rounded-full bg-white shadow-sm" />
+                </span>
+              </button>
+            )}
+
+            {onToggleLocalOnlyMode && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={!localOnlyMode}
+                onClick={() => onToggleLocalOnlyMode(!localOnlyMode)}
+                className={cn(
+                  "w-full flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left transition-all cursor-pointer",
+                  !localOnlyMode
+                    ? "border-foreground/10 bg-foreground/4 hover:bg-foreground/6"
+                    : "border-foreground/20 bg-foreground/10"
+                )}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Radio className={cn("w-3.5 h-3.5 shrink-0", !localOnlyMode ? "text-ok-700 dark:text-ok-400" : "text-foreground/50")} />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-foreground truncate">Room sync</div>
+                    <div className="text-[10px] text-foreground/55 truncate">
+                      {localOnlyMode ? "Room off — playing locally" : "Turn off to play solo on this device"}
+                    </div>
+                  </div>
+                </div>
+                <span className={cn(
+                  "inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors",
+                  !localOnlyMode ? "bg-ok-500 justify-end" : "bg-foreground/20 justify-start"
+                )}>
+                  <span className="h-4 w-4 rounded-full bg-white shadow-sm" />
+                </span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Scrollable list segregated by User */}

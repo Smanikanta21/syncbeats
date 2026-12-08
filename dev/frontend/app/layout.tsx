@@ -5,6 +5,7 @@ import { Archivo, JetBrains_Mono } from "next/font/google";
 import Script from "next/script";
 import "./globals.css";
 import { AuthProvider } from "../context/AuthContext";
+import { redirectNativeGoogleReturn } from "../lib/nativeGoogle";
 import { AudioProvider } from "../context/AudioContext";
 import { AppAtmosphereBoundary } from "../components/AppAtmosphereBoundary";
 import { ThemeProvider } from "../context/ThemeProvider";
@@ -120,6 +121,7 @@ export default function RootLayout({
       className={`${archivo.variable} ${jetbrainsMono.variable} antialiased`}
     >
       <head>
+        <script dangerouslySetInnerHTML={{ __html: redirectNativeGoogleReturn }} />
         {/* iOS home-screen installs retain the URL used when first installed.
             Redirect stale root/intro launch URLs before React can paint them. */}
         <Script id="standalone-room-launch" strategy="beforeInteractive">

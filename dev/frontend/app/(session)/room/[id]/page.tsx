@@ -64,6 +64,19 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
     approveJoin,
     denyJoin,
     setReady,
+    jumpToTrack,
+    toggleShuffle,
+    toggleRepeat,
+    toggleAutoplay,
+    playOnThisDevice,
+    setPlayOnThisDevice,
+    localOnlyMode,
+    setLocalOnlyMode,
+    enqueueLocalTrack,
+    reorderLocalQueue,
+    clearLocalQueue,
+    removeFromQueue,
+    resetRoom,
     prefetch,
   } = useRoom({
     roomId: roomId,
@@ -73,7 +86,7 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
     connectionAttempt,
   });
 
-  const connectionError = joinStatus === "denied" || joinStatus === "not_found" || isTimedOut;
+  const connectionError = !localOnlyMode && (joinStatus === "denied" || joinStatus === "not_found" || isTimedOut);
   const { setLoadingTask } = useLoadingTasks();
 
   useEffect(() => {
@@ -103,10 +116,10 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
   // Allow the join retry window; session loading and host approval are separate.
   useEffect(() => {
     setIsTimedOut(false);
-    if (!roomJoinTimedOut(joinStatus, authLoading)) return;
+    if (localOnlyMode || !roomJoinTimedOut(joinStatus, authLoading)) return;
     const timer = setTimeout(() => setIsTimedOut(true), 20000);
     return () => clearTimeout(timer);
-  }, [joinStatus, authLoading, roomId, connectionAttempt]);
+  }, [joinStatus, authLoading, roomId, connectionAttempt, localOnlyMode]);
 
   // Auto-redirect if not logged in
   useEffect(() => {
@@ -147,7 +160,9 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
   const {
     setIsRoomPlaying, setParticipants, setClockOffset, setPendingRequests,
     setHostId, setJoinStatus, setIsPrivate, setDeviceSyncProgress, setIncomingTrack,
-    setPrefetch, setPlay, setPause, setSeek, setNextTrack, setPrevTrack
+    setPrefetch, setPlay, setPause, setSeek, setNextTrack, setPrevTrack,
+    setLocalOnlyMode: setSyncLocalOnlyMode, setPlayOnThisDevice: setSyncPlayOnThisDevice,
+    setEnqueueLocalTrack,
   } = useSyncInfo();
 
   useEffect(() => {
@@ -161,6 +176,9 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
     setDeviceSyncProgress(() => deviceSyncProgress);
     setIncomingTrack(incomingTrack || null);
     setPrefetch(prefetch);
+    setSyncLocalOnlyMode(localOnlyMode);
+    setSyncPlayOnThisDevice(playOnThisDevice);
+    setEnqueueLocalTrack(() => enqueueLocalTrack);
 
     setPlay(() => play);
     setPause(() => pause);
@@ -170,10 +188,12 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
   }, [
     isPlaying, participants, clockOffset, pendingRequests, hostId,
     joinStatus, isPrivate, deviceSyncProgress, incomingTrack, prefetch,
+    localOnlyMode, playOnThisDevice, enqueueLocalTrack,
     play, pause, seek, nextTrack, prevTrack,
     setIsRoomPlaying, setParticipants, setClockOffset, setPendingRequests,
     setHostId, setJoinStatus, setIsPrivate, setDeviceSyncProgress, setIncomingTrack,
-    setPrefetch, setPlay, setPause, setSeek, setNextTrack, setPrevTrack
+    setPrefetch, setSyncLocalOnlyMode, setSyncPlayOnThisDevice, setEnqueueLocalTrack,
+    setPlay, setPause, setSeek, setNextTrack, setPrevTrack
   ]);
 
   // Playback actions (wired to socket via useRoom)
@@ -202,7 +222,7 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
 
 
       {/* Subtle reconnecting banner — shown when socket drops while already in room */}
-      {isReconnecting && !isConnected && (
+      {isReconnecting && !isConnected && !localOnlyMode && (
         <div className="fixed top-0 left-0 right-0 z-9999 flex justify-center pt-16 pointer-events-none">
           <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-background/80 backdrop-blur-xl border border-foreground/10 shadow-lg text-sm font-medium text-foreground/70">
             <svg className="w-3.5 h-3.5 animate-spin" viewBox="0 0 24 24" fill="none">
@@ -316,6 +336,19 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
           isPlaying={isPlaying}
           deviceSyncProgress={deviceSyncProgress}
           isPrivate={isPrivate}
+          playOnThisDevice={playOnThisDevice}
+          onSetPlayOnThisDevice={setPlayOnThisDevice}
+          localOnlyMode={localOnlyMode}
+          onSetLocalOnlyMode={setLocalOnlyMode}
+          onJumpToTrack={jumpToTrack}
+          onToggleShuffle={toggleShuffle}
+          onToggleRepeat={toggleRepeat}
+          onToggleAutoplay={toggleAutoplay}
+          onRemoveTrack={removeFromQueue}
+          onEnqueueLocalTrack={enqueueLocalTrack}
+          onReorderLocalQueue={reorderLocalQueue}
+          onClearLocalQueue={clearLocalQueue}
+          onResetRoom={resetRoom}
           audio={{
             isPlaying: audio.isPlaying,
             isReady: audio.isReady,

@@ -7,7 +7,7 @@ import {
   createContext, useContext, useEffect, useState, useCallback, useMemo,
   type ReactNode,
 } from "react";
-import { finishNativeGoogle, isNativeGoogleReturn } from "../lib/nativeGoogle";
+import { isNativeGoogleReturn } from "../lib/nativeGoogle";
 import { authApi, clearAuthToken, getAuthToken, setAuthToken, devicesApi, type Device, type User, ApiError } from "../lib/api";
 import { getSocket } from "../lib/socket";
 import { connectAccountUpdates } from "../lib/accountUpdates";
@@ -168,9 +168,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (typeof window === "undefined") return;
 
-    // Native return codes are exchanged by the Mac, without creating a browser session.
+    // Only the native sign-in page completes this handoff.
     if (isNativeGoogleReturn(window.location.hash)) {
-      void finishNativeGoogle();
+      if (window.location.pathname !== "/auth/native") {
+        window.location.replace("/auth/native" + window.location.hash);
+      }
       return;
     }
 

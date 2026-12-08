@@ -8,6 +8,8 @@ import { HybridRelay } from './HybridRelay';
 
 import { UserRepository } from '../auth/UserRepository';
 import { registerAccountUpdates } from '../library/AccountUpdates';
+import { RoomAutoplayService } from '../core/RoomAutoplayService';
+import prisma from '../db/prisma';
 import {
   JoinPayload, LeavePayload, SeekPayload, PingPayload, RoomSnapshot, SetParticipantVolumePayload, ChatMessage, RepeatMode
 } from '../types';
@@ -24,6 +26,7 @@ export class SocketHandler {
   private userRepo: UserRepository = new UserRepository();
   private readonly persistence: RoomPersistence;
   private readonly hybrid: HybridRelay;
+  private readonly autoplayService: RoomAutoplayService;
 
   constructor(
     private io:          Server,
@@ -31,6 +34,7 @@ export class SocketHandler {
     private roomRepo:    RoomRepository,
   ) {
     this.hybrid = new HybridRelay(io, roomManager);
+    this.autoplayService = new RoomAutoplayService(roomManager, prisma);
     this.persistence = new RoomPersistence(
       (roomId, state) => this.roomRepo.savePlaybackState(roomId, state),
       (roomId, error) => logErrorToFile(error, { source: 'Room persistence: ' + roomId }),
@@ -107,6 +111,7 @@ export class SocketHandler {
       this.io.to(roomId).emit('room:queueChanged', {
         roomId, roomInstanceId: snap?.roomInstanceId, queue, queueVersion: snap?.queueVersion,
         nextTrack: snap?.nextTrack, shuffle: snap?.shuffle, repeatMode: snap?.repeatMode,
+        autoplay: snap?.autoplay,
       });
 
       const room = this.roomManager.get(roomId);
@@ -116,6 +121,12 @@ export class SocketHandler {
           queue: room.getQueueState(),
         });
       }
+    });
+
+    this.roomManager.on('room:needAutoplay', ({ roomId, seedTrack }: { roomId: string; seedTrack?: any }) => {
+      void this.autoplayService.handleNeedAutoplay(roomId, seedTrack).catch(err => {
+        logErrorToFile(err, { source: `Room autoplay: ${roomId}` });
+      });
     });
 
     this.roomManager.on('playback:schedule', (payload: any) => {
@@ -169,6 +180,7 @@ export class SocketHandler {
         }
 
         const dbRoom = await this.roomRepo.findById(roomId);
+        if (!socket.connected) return;
         if (!dbRoom || dbRoom.ended_at) {
           this.roomManager.remove(roomId);
           socket.emit('room:notFound', {
@@ -247,6 +259,7 @@ export class SocketHandler {
 
         if (room.getIsPrivate() && roomHasActiveHost && !isHost && !room.hasParticipant(socket.id)) {
           const hasJoinedBefore = await this.roomRepo.hasParticipantPreviouslyJoined(roomId, socket.data.userId);
+          if (!socket.connected) return;
           if (!hasJoinedBefore) {
             socket.emit('room:joinPendingApproval', { roomId });
             const hostSockets = room.snapshot().participants.filter((p: any) => p.userId === snapshot.hostId);
@@ -518,12 +531,12 @@ export class SocketHandler {
       console.log(`[Room ${roomId}] ${socket.id} is ready: ${isReady}`);
     });
 
-    socket.on('playback:blocked', ({ roomId, blocked }: { roomId: string; blocked: boolean }) => {
+    socket.on('playback:blocked', ({ roomId, blocked, muted }: { roomId: string; blocked: boolean; muted?: boolean }) => {
       const room = this.roomManager.get(roomId);
       if (!room) return;
 
-      room.setParticipantBlocked(socket.id, blocked);
-      console.log(`[Room ${roomId}] ${socket.id} is blocked: ${blocked}`);
+      room.setParticipantBlocked(socket.id, !!blocked, !!muted);
+      console.log(`[Room ${roomId}] ${socket.id} is blocked: ${blocked} (muted: ${!!muted})`);
     });
 
     // ── Peer-to-Peer file sharing relays via WebSockets ──────────────────────

@@ -17,6 +17,7 @@ export interface Participant {
   isReady:     boolean;
   volume:      number;
   isBlocked?:  boolean;
+  isMuted?:    boolean;
   userId?:     string;
   deviceId?:   string;
   deviceName?: string;

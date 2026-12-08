@@ -14,7 +14,18 @@ export function classifyBrowserDevice(signals: BrowserSignals) {
 }
 
 export function currentBrowserDevice() {
-  return classifyBrowserDevice(typeof navigator === "undefined" ? { userAgent: "" } : navigator);
+    return classifyBrowserDevice(typeof navigator === "undefined" ? { userAgent: "" } : navigator);
+}
+
+/** Publish the client identity after an accepted join, retaining user-assigned names. */
+export function browserDeviceAnnouncement(device: ReturnType<typeof classifyBrowserDevice>,
+  participant?: { outputDeviceName?: string | null; outputDeviceType?: string | null }) {
+  const existingName = participant?.outputDeviceName?.trim();
+  const genericName = !existingName || /^(default|default output|system default|mac|macintosh|computer|speakers?|built-in speakers?)$/i.test(existingName);
+  const deviceName = genericName ? device.name : existingName;
+  const deviceType = device.type;
+  if (participant?.outputDeviceName === deviceName && participant?.outputDeviceType === deviceType) return;
+  return { deviceName, deviceType };
 }
 
 export function savedDeviceKind(userAgent: string | null) {
