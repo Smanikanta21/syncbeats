@@ -15,7 +15,13 @@ struct SharedRoomQueue: View {
     let palette: NativePalette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var positioned = false
-    private var played: [RoomTrack] { Array(room.recentRoomTracks.filter { $0.id != room.currentTrack?.id }.reversed()) }
+    private var played: [RoomTrack] {
+        let serverPlayed = room.queue
+            .filter { $0.playedAt != nil && $0.id != room.currentTrack?.id }
+            .sorted { ($0.playedAt ?? 0) < ($1.playedAt ?? 0) }
+        if !serverPlayed.isEmpty { return serverPlayed }
+        return Array(room.recentRoomTracks.filter { $0.id != room.currentTrack?.id }.reversed())
+    }
 
     var body: some View {
         ScrollViewReader { proxy in

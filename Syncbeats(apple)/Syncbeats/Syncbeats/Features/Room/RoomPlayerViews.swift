@@ -8,47 +8,100 @@ struct RoomMiniPlayer: View {
     var onFloat: () -> Void
     var floating = false
     var body: some View {
+        if room.currentTrack == nil && !floating {
+            HStack(spacing: 8) {
+                Text("Add a song to start listening")
+                    .font(.subheadline)
+                    .foregroundStyle(palette.secondary)
+                Spacer(minLength: 8)
+                Button(action: onQueue) {
+                    Label("Queue", systemImage: "list.bullet")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NativeButtonStyle(palette: palette))
+                .accessibilityLabel("Open shared queue")
+            }
+            .padding(.horizontal, 16)
+            .background(palette.background)
+        } else {
+            playbackControls
+        }
+    }
+
+    @ViewBuilder private var playbackControls: some View {
         #if os(iOS)
         MobileRoomMiniPlayer(room: room, palette: palette, onExpand: onExpand, onQueue: onQueue)
         #else
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Button(action: onExpand) {
-                    HStack(spacing: 12) {
-                        RoomArtwork(request: room.currentTrack?.artworkRequest, palette: palette).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 7))
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(room.currentTrack?.title ?? "Choose your first track").font(.system(size: 13, weight: .medium)).lineLimit(1)
-                            Text(room.currentTrack?.artistLabel ?? "Your shared room is ready").font(.system(size: 11)).foregroundStyle(palette.quiet).lineLimit(1)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(NativeButtonStyle(palette: palette))
-                    .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { value in
-                        if PlayerGestures.expands(translation: value.translation, predicted: value.predictedEndTranslation) { onExpand() }
-                    })
-                    #if os(macOS)
-                    .accessibilityLabel("Open full-screen player")
-                    #else
-                    .accessibilityLabel("Open full player")
-                    #endif
-                if floating {
-                    Button(action: room.togglePlayback) { Image(systemName: room.pendingPlay ? "stop.fill" : room.isPlaying ? "pause.fill" : "play.fill").frame(width: 32, height: 32) }
-                        .buttonStyle(NativeButtonStyle(palette: palette)).foregroundStyle(palette.gold).disabled(!room.canControl || room.currentTrack == nil)
+        if floating {
+            VStack(spacing: 6) {
+                HStack { trackInfo
+                    Button(action: room.togglePlayback) {
+                        Image(systemName: room.pendingPlay ? "stop.fill" : room.isPlaying ? "pause.fill" : "play.fill")
+                            .frame(width: 32, height: 32)
+                    }.buttonStyle(.plain).foregroundStyle(palette.gold)
+                        .disabled(!room.canControl || room.currentTrack == nil)
                         .accessibilityLabel(room.pendingPlay ? "Cancel pending playback" : room.isPlaying ? "Pause room" : "Play room")
-                } else { RoomTransport(room: room, palette: palette, compact: true) }
-                Button(action: onQueue) { Image(systemName: "list.bullet").frame(width: 30, height: 32) }
-                    .buttonStyle(NativeButtonStyle(palette: palette)).accessibilityLabel("Open shared queue")
-                #if os(macOS)
-                if !floating {
-                    Button(action: onFloat) { Image(systemName: "pip.enter").frame(width: 30, height: 32) }
-                        .buttonStyle(NativeButtonStyle(palette: palette)).accessibilityLabel("Float player above other windows")
+                    utilities
                 }
-                #endif
-            }
-            RoomProgress(room: room, palette: palette)
-        }.padding(.horizontal, floating ? 16 : 24).padding(.vertical, 12)
-            .background(floating ? palette.panel : palette.background).foregroundStyle(palette.text)
+                RoomProgress(room: room, palette: palette)
+            }.padding(12).background(palette.panel)
+        } else {
+            GeometryReader { geometry in
+                if geometry.size.width >= 760 {
+                    let centerWidth = min(420, geometry.size.width * 0.38)
+                    HStack(spacing: 18) {
+                        trackInfo.frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(spacing: 3) {
+                            RoomTransport(room: room, palette: palette, compact: true)
+                            RoomProgress(room: room, palette: palette, inlineTimes: true)
+                        }.frame(width: centerWidth)
+                        utilities.frame(maxWidth: .infinity, alignment: .trailing)
+                    }.padding(.horizontal, 20).frame(maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 4) {
+                        HStack(spacing: 8) {
+                            trackInfo
+                            RoomTransport(room: room, palette: palette, compact: true)
+                            utilities
+                        }
+                        RoomProgress(room: room, palette: palette, inlineTimes: true)
+                    }.padding(.horizontal, 12).frame(maxHeight: .infinity)
+                }
+            }.frame(height: 80).background(palette.panel).foregroundStyle(palette.text)
+        }
         #endif
     }
+
+    #if os(macOS)
+    private var trackInfo: some View {
+        Button(action: onExpand) {
+            HStack(spacing: 12) {
+                RoomArtwork(request: room.currentTrack?.artworkRequest, palette: palette).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 7))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(room.currentTrack?.title ?? "Choose your first track").font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(!room.playOnThisDevice ? "Audio off on this device" : room.isLocalMode ? "Local playback · Room off" : room.currentTrack?.artistLabel ?? "Your shared room is ready").font(.system(size: 11)).foregroundStyle(palette.quiet).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.contentShape(Rectangle())
+        }.buttonStyle(NativeButtonStyle(palette: palette))
+            .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { value in
+                if PlayerGestures.expands(translation: value.translation, predicted: value.predictedEndTranslation) { onExpand() }
+            })
+            .accessibilityLabel("Open full-screen player")
+    }
+    private var utilities: some View {
+        HStack(spacing: 4) {
+            Button(action: onQueue) { Image(systemName: "list.bullet").frame(width: 30, height: 32) }
+                .buttonStyle(NativeButtonStyle(palette: palette)).accessibilityLabel("Open shared queue")
+            if !floating {
+                Button(action: onFloat) { Image(systemName: "pip.enter").frame(width: 30, height: 32) }
+                    .buttonStyle(NativeButtonStyle(palette: palette)).accessibilityLabel("Float player above other windows")
+            }
+        }
+    }
+    #endif
 }
 
 struct RoomExpandedPlayer: View {
@@ -114,9 +167,16 @@ struct RoomExpandedPlayer: View {
                     RoomTransport(room: room, palette: palette)
                 }.padding(.horizontal, 28).padding(.vertical, 18)
                 Group {
-                    if room.audio.loading { Text("Preparing audio on this Mac…") }
+                    if !room.playOnThisDevice {
+                        HStack(spacing: 8) {
+                            Text("Audio off on this Mac")
+                            Button("Turn on") { room.setPlayOnThisDevice(true) }
+                        }
+                    } else if room.audio.loading { Text("Preparing audio on this Mac…") }
                     else if let error = room.audio.error {
                         HStack { Text(error).lineLimit(2); Button("Retry audio") { room.retryAudio() } }
+                    } else if room.isLocalMode {
+                        Text(room.audio.loadedKey != nil ? "Playing locally · Room off" : "Room off · choose a track for this Mac")
                     } else { Text(room.audio.loadedKey != nil ? "Audio ready on this Mac" : "Choose a track for this Mac") }
                 }.font(.system(size: 11)).foregroundStyle(palette.secondary).padding(.bottom, 16)
                 Spacer(minLength: 0)
@@ -208,7 +268,7 @@ private struct RoomQueueGlass: ViewModifier {
     }
     @ViewBuilder private func surface(_ content: Content) -> some View {
         if reduceTransparency || contrast == .increased {
-            content.background(light ? Color(white: 0.97) : Color(white: 0.12), in: shape)
+            content.background(light ? Color(white: 0.97) : Color(hex: 0x181A1B), in: shape)
         } else if #available(macOS 26.0, iOS 26.0, *) {
             content.glassEffect(.regular, in: shape)
         } else {

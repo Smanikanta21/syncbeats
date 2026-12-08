@@ -61,6 +61,6 @@ actor RoomArtworkCache {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true
         ] as CFDictionary) else { return nil }
-        return RoomDecodedArtwork(image: image)
+        return RoomDecodedArtwork(image: DiscoveryArtworkDecoder.removingVideoMatte(from: image))
     }
 }

@@ -444,6 +444,7 @@ struct NotchLifecycle: View {
                     }
                 } else { controller.hide() }
             }
+            .onDisappear { controller.hide() }
             .onChange(of: model.phase) { _, phase in if phase != .signedIn { room.disconnect() } }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                 controller.hide()

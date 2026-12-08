@@ -111,7 +111,69 @@ nonisolated enum DiscoveryArtworkDecoder {
                 kCGImageSourceThumbnailMaxPixelSize: 600,
                 kCGImageSourceCreateThumbnailWithTransform: true
               ] as CFDictionary) else { return nil }
-        return DiscoveryArtworkImage(image: image, tint: CoverPalette.extract(image).first ?? CoverPalette.fallback[0])
+        let cover = removingVideoMatte(from: image)
+        return DiscoveryArtworkImage(image: cover, tint: CoverPalette.extract(cover).first ?? CoverPalette.fallback[0])
+    }
+
+    /// Landscape or portrait video thumbnails can pad a frame with uniform black bars.
+    /// Trim symmetric dark borders before aspect-filling square cards; square covers bypass this path.
+    static func removingVideoMatte(from image: CGImage) -> CGImage {
+        guard abs(image.width - image.height) > 4 else { return image }
+        return trimHorizontalPillarbox(from: trimVerticalLetterbox(from: image))
+    }
+
+    private static func trimVerticalLetterbox(from image: CGImage) -> CGImage {
+        let width = image.width, height = image.height
+        guard abs(width - height) > 4, width >= 48, height >= 48 else { return image }
+        let sampleWidth = min(width, 96)
+        guard let context = CGContext(data: nil, width: sampleWidth, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: sampleWidth, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+              let storage = context.data else { return image }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sampleWidth, height: height))
+        let pixels = storage.assumingMemoryBound(to: UInt8.self)
+        let minHeight = width > height ? max(24, Int((Double(width) * 10 / 21).rounded())) : width
+        let fallback = abs(width * 3 - height * 4) <= 4 ? (height - Int((Double(width) * 9 / 16).rounded())) / 2 : nil
+        guard let inset = symmetricDarkMargin(length: height, minBar: max(6, height / 14),
+                                              maxInset: max(0, (height - minHeight) / 2), fallbackInset: fallback,
+                                              peak: { row in
+            UnsafeBufferPointer(start: pixels.advanced(by: row * sampleWidth), count: sampleWidth).max() ?? 0
+        }) else { return image }
+        return image.cropping(to: CGRect(x: 0, y: inset, width: width, height: height - inset * 2)) ?? image
+    }
+
+    private static func trimHorizontalPillarbox(from image: CGImage) -> CGImage {
+        let width = image.width, height = image.height
+        guard width > height + 4, width >= 48, height >= 48 else { return image }
+        let sampleHeight = min(height, 96)
+        guard let context = CGContext(data: nil, width: width, height: sampleHeight, bitsPerComponent: 8,
+                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+              let storage = context.data else { return image }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: sampleHeight))
+        let pixels = storage.assumingMemoryBound(to: UInt8.self)
+        let inset1_1 = (width - height) / 2
+        guard let inset = symmetricDarkMargin(length: width, minBar: max(6, width / 16),
+                                              maxInset: inset1_1, fallbackInset: inset1_1,
+                                              peak: { col in
+            var value: UInt8 = 0
+            for row in 0..<sampleHeight { value = max(value, pixels[row * width + col]) }
+            return value
+        }) else { return image }
+        return image.cropping(to: CGRect(x: inset, y: 0, width: width - inset * 2, height: height)) ?? image
+    }
+
+    private static func symmetricDarkMargin(length: Int, minBar: Int, maxInset: Int,
+                                            fallbackInset: Int?, peak: (Int) -> UInt8) -> Int? {
+        let leading = (0..<length).first(where: { peak($0) > 24 }) ?? length
+        let trailing = (0..<length).first(where: { peak(length - 1 - $0) > 24 }) ?? length
+        var inset = leading >= minBar && trailing >= minBar ? min(min(leading, trailing), maxInset) : 0
+        // Standard 4:3/16:9 seams can show slight JPEG ringing in the 2 boundary pixels.
+        if let fallbackInset, fallbackInset >= 4, inset < fallbackInset,
+           (0..<(fallbackInset - 2)).allSatisfy({ peak($0) <= 24 && peak(length - 1 - $0) <= 24 }) {
+            inset = fallbackInset
+        }
+        guard inset >= 4, inset * 2 < length,
+              (inset..<(length - inset)).contains(where: { peak($0) > 32 }) else { return nil }
+        return inset
     }
 }
 
@@ -141,6 +203,8 @@ struct DiscoveryArtwork: View {
                 RoundedRectangle(cornerRadius: radius).fill(palette.raised)
                 if let artwork {
                     Image(decorative: artwork.image, scale: 1).resizable().scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
                 } else {
                     placeholder.font(.system(size: max(12, min(22, geometry.size.width * 0.22)), weight: .medium))
                         .foregroundStyle(palette.quiet)

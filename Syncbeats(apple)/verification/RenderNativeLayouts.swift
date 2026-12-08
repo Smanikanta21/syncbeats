@@ -32,7 +32,9 @@ struct RenderNativeLayouts {
                     RoomMiniPlayer(room: room, palette: palette, onExpand: {}, onQueue: {}, onFloat: {})
                 }.background(palette.background)
                     .environment(\.colorScheme, light ? .light : .dark)
-                try render(mini, name: "mini-player-\(theme)", width: 720, height: 240, output: output)
+                for width in [520, 720, 1280] {
+                    try render(mini, name: "mini-player-\(width)-\(theme)", width: CGFloat(width), height: 104, output: output)
+                }
             }
             return
         }
@@ -65,6 +67,20 @@ struct RenderNativeLayouts {
         let suite = "SyncBeats.LayoutReview." + UUID().uuidString
         let preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
+        if CommandLine.arguments.contains("--search-only") {
+            let room = RoomSession()
+            room.apply(try RoomFixtures.snapshot(originalArtwork: true))
+            let songs = try RoomFixtures.originalSongs()
+            for (width, height) in [(CGFloat(360), CGFloat(820)), (820, 1000), (1180, 820)] {
+                let palette = NativePalette(light: width == 820)
+                let view = ScrollView {
+                    RoomSearchRecordings(tracks: songs, room: room, palette: palette, width: width - 32,
+                                         onSaveSong: { _ in }).padding(16)
+                }.foregroundStyle(palette.text).background(palette.background)
+                try render(view, name: "search-recordings-\(Int(width))", width: width, height: height, output: output)
+            }
+            return
+        }
         if CommandLine.arguments.contains("--queue-only") {
             let room = RoomSession()
             room.apply(try RoomFixtures.snapshot(originalArtwork: true))
@@ -128,42 +144,60 @@ struct RenderNativeLayouts {
             }
             return
         }
-        let scenarios: [(String, CGFloat, CGFloat, EntryPhase, AccountMode, String, Int)] = [
-            ("intro-small", 720, 560, .introduction, .login, "dark", 0),
-            ("intro-default", 960, 720, .introduction, .login, "dark", 1),
-            ("intro-large-light", 1600, 900, .introduction, .login, "light", 2),
-            ("login-small", 720, 560, .authentication, .login, "dark", 0),
-            ("login-narrow", 480, 760, .authentication, .login, "light", 0),
-            ("login-default", 960, 720, .authentication, .login, "dark", 0),
-            ("login-wide", 1920, 1080, .authentication, .login, "dark", 0),
-            ("login-fullscreen-mac", 1512, 982, .authentication, .login, "light", 0),
-            ("login-fullscreen-large", 2560, 1440, .authentication, .login, "dark", 0),
-            ("signup-fullscreen", 1920, 1080, .authentication, .signup, "light", 0),
-            ("intro-fullscreen", 1920, 1080, .introduction, .login, "dark", 0),
-            ("signup-light", 960, 720, .authentication, .signup, "light", 0),
-            ("room-small", 720, 560, .signedIn, .login, "dark", 0),
-            ("room-small-light", 720, 560, .signedIn, .login, "light", 0),
-            ("room-drawer", 1099, 660, .signedIn, .login, "dark", 0),
-            ("room-wide-short", 1512, 560, .signedIn, .login, "dark", 0),
-            ("room-dock-boundary", 1100, 720, .signedIn, .login, "dark", 0),
-            ("room-default", 960, 720, .signedIn, .login, "dark", 0),
-            ("room-fullscreen", 1512, 982, .signedIn, .login, "dark", 0),
-            ("room-fullscreen-light", 1920, 1080, .signedIn, .login, "light", 0),
-            ("room-empty", 1512, 982, .signedIn, .login, "dark", 0)
+        let scenarios: [(String, CGFloat, CGFloat, EntryPhase, AccountMode, String)] = [
+            ("restore-phone", 320, 568, .restoring, .login, "light"),
+            ("restore-desktop", 960, 720, .restoring, .login, "dark"),
+            ("welcome-phone-width", 320, 568, .introduction, .login, "dark"),
+            ("welcome-tablet-portrait-width", 820, 1180, .introduction, .login, "light"),
+            ("welcome-tablet-landscape-width", 1180, 820, .introduction, .login, "dark"),
+            ("intro-small", 720, 560, .introduction, .login, "dark"),
+            ("intro-default", 960, 720, .introduction, .login, "dark"),
+            ("intro-large-light", 1600, 900, .introduction, .login, "light"),
+            ("login-phone-width", 320, 568, .authentication, .login, "dark"),
+            ("signup-phone-width", 320, 568, .authentication, .signup, "light"),
+            ("login-small", 720, 560, .authentication, .login, "dark"),
+            ("login-narrow", 480, 760, .authentication, .login, "light"),
+            ("login-default", 960, 720, .authentication, .login, "dark"),
+            ("login-wide", 1920, 1080, .authentication, .login, "dark"),
+            ("login-fullscreen-mac", 1512, 982, .authentication, .login, "light"),
+            ("login-fullscreen-large", 2560, 1440, .authentication, .login, "dark"),
+            ("signup-fullscreen", 1920, 1080, .authentication, .signup, "light"),
+            ("intro-fullscreen", 1920, 1080, .introduction, .login, "dark"),
+            ("signup-light", 960, 720, .authentication, .signup, "light"),
+            ("room-empty-phone-width", 320, 568, .signedIn, .login, "dark"),
+            ("room-phone-landscape-width", 740, 360, .signedIn, .login, "dark"),
+            ("room-tablet-portrait-width", 820, 1180, .signedIn, .login, "dark"),
+            ("room-tablet-landscape-width", 1180, 820, .signedIn, .login, "dark"),
+            ("library-phone-width", 320, 568, .signedIn, .login, "dark"),
+            ("room-small", 720, 560, .signedIn, .login, "dark"),
+            ("room-small-light", 720, 560, .signedIn, .login, "light"),
+            ("room-drawer", 1099, 660, .signedIn, .login, "dark"),
+            ("room-wide-short", 1512, 560, .signedIn, .login, "dark"),
+            ("room-dock-boundary", 1100, 720, .signedIn, .login, "dark"),
+            ("room-default", 960, 720, .signedIn, .login, "dark"),
+            ("room-fullscreen", 1512, 982, .signedIn, .login, "dark"),
+            ("room-fullscreen-light", 1920, 1080, .signedIn, .login, "light"),
+            ("room-empty", 1512, 982, .signedIn, .login, "dark")
         ]
-        for (name, width, height, phase, mode, appearance, intro) in scenarios {
+        for (name, width, height, phase, mode, appearance) in scenarios {
             let model = AppModel(api: AuthAPI(baseURL: URL(string: "http://127.0.0.1:5169/auth-service")!, deviceID: "layout-review"),
                                  store: EmptySessionStore(), preferences: preferences)
             model.phase = phase
             model.accountMode = mode
             model.appearance = appearance
-            model.introIndex = intro
             let room = RoomSession()
             if phase == .signedIn {
                 model.roomID = "123456"
                 model.account = Account(id: "review", name: "Studio listener", email: "review@example.test", emailVerifiedAt: nil)
-                room.apply(try RoomFixtures.snapshot(empty: name == "room-empty", originalArtwork: true))
-                if name != "room-empty" { room.applyLayoutReview(try RoomFixtures.originalSongs()) }
+                let empty = name.hasPrefix("room-empty") || name == "library-phone-width"
+                room.apply(try RoomFixtures.snapshot(empty: empty, originalArtwork: true))
+                if !empty { room.applyLayoutReview(try RoomFixtures.originalSongs()) }
+                let catalog = MusicCatalog(languages: [], genres: [], artists: [])
+                let pick = MusicPick(id: "review-artist", name: "Tycho", query: "Tycho", reason: "Discover a new artist")
+                let feed = MusicFeed(modelVersion: "fixture", profile: MusicTaste(),
+                                     sections: [.init(id: "review-picks", title: "Artists to try", picks: [pick])])
+                room.applyMusicLayoutReview(catalog, feed: feed)
+                if name == "library-phone-width" { model.workspaceSection = .songs }
             }
             // ImageRenderer omits AppKit-backed scroll views and text fields.
             // Render an owned offscreen hosting window to include those controls.
@@ -189,6 +223,8 @@ struct RenderNativeLayouts {
             window.close()
             print(file.path)
         }
+        if CommandLine.arguments.contains("--entry-only") { return }
+
         let room = RoomSession()
         room.apply(try RoomFixtures.snapshot(originalArtwork: true))
         for (width, height) in [(CGFloat(720), CGFloat(560)), (960, 720), (1512, 982), (2560, 1440)] {

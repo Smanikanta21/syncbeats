@@ -14,17 +14,14 @@ struct RoomWorkspaceView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copied = false
     @State private var showsDevices = false
+    @State private var showsJoinRoom = false
+    @State private var roomCode = ""
+    @State private var joiningRoom = false
+    @State private var joinError: String?
     @State private var showsPlayer = false
     @State private var showsPlayerQueue = false
     @State private var isFloating = false
-    @State private var library = NativeLibraryStore()
-    private var showsHeaderRoomCode: Bool {
-        #if os(iOS)
-        model.accountPage == nil
-        #else
-        true
-        #endif
-    }
+    @State private var library = NativeLibraryStore(prefetchesAll: true)
     #if os(macOS)
     @State private var floatingPlayer = FloatingPlayerController()
     @State private var fullScreenPlayer = FullScreenPlayerController()
@@ -34,42 +31,38 @@ struct RoomWorkspaceView: View {
         GeometryReader { geometry in
             let presentation = RoomLayout.devices(width: geometry.size.width)
             VStack(spacing: 0) {
-                header(presentation: presentation).padding(.horizontal, geometry.size.width < 600 ? 16 : 28).padding(.vertical, 12)
+                header(wide: geometry.size.width >= 680)
+                    .padding(.horizontal, geometry.size.width < 600 ? 16 : 24)
+                    .padding(.vertical, 4)
                 Rectangle().fill(palette.line).frame(height: 1)
                 if let message = room.errorMessage ?? model.errorMessage { errorBanner(message) }
-                if model.accountPage == nil && model.workspaceSection == .home && (model.isLoadingRoom || model.roomID == nil) { openingRoom }
-                else {
-                    HStack(spacing: 0) {
-                        ZStack {
-                            switch model.accountPage {
-                            case .profile: AccountProfileView(model: model, room: room, palette: palette)
-                            case .settings: AccountSettingsView(model: model, room: room, palette: palette)
-                            case nil: NativeCollectionWorkspace(section: $model.workspaceSection, library: library, room: room,
-                                palette: palette, onOpenPlayer: openListeningPlayer, onSave: { result in
-                                    Task {
-                                        await library.save(result)
-                                        if let error = library.error { room.errorMessage = error }
-                                        else { room.statusMessage = library.message }
-                                    }
-                                })
-                            }
-                        }.nativePageTransition(value: model.accountPage)
-                            .clipped()
-                        #if os(macOS)
-                        if showsDevices && presentation == .docked { deviceRail.frame(width: 270) }
-                        #endif
-                    }.overlay(alignment: .trailing) {
-                        #if os(macOS)
-                        if showsDevices && presentation == .drawer {
-                            ZStack(alignment: .trailing) {
-                                palette.background.opacity(0.65).onTapGesture { showsDevices = false }.accessibilityHidden(true)
-                                deviceRail.frame(width: 280).shadow(color: .black.opacity(0.14), radius: 20, x: -8)
-                            }
+                HStack(spacing: 0) {
+                    Group {
+                        switch model.accountPage {
+                        case .profile: AccountProfileView(model: model, room: room, palette: palette)
+                        case .settings: AccountSettingsView(model: model, room: room, palette: palette)
+                        case nil:
+                            NativeCollectionWorkspace(section: $model.workspaceSection, library: library, room: room,
+                                                      palette: palette, home: { collectionHome })
                         }
-                        #endif
                     }
+                    .nativePageTransition(value: model.accountPage)
+                    .clipped()
+                    #if os(macOS)
+                    if showsDevices && presentation == .docked { deviceRail.frame(width: 270) }
+                    #endif
+                }.overlay(alignment: .trailing) {
+                    #if os(macOS)
+                    if showsDevices && presentation != .docked {
+                        ZStack(alignment: .trailing) {
+                            palette.background.opacity(0.65).onTapGesture { showsDevices = false }.accessibilityHidden(true)
+                            deviceRail.frame(width: 280).shadow(color: .black.opacity(0.14), radius: 20, x: -8)
+                        }
+                    }
+                    #endif
                 }
                 if !showsPlayer && !isFloating {
+                    Rectangle().fill(palette.line).frame(height: 1)
                     RoomMiniPlayer(room: room, palette: palette, onExpand: openListeningPlayer,
                                    onQueue: { showsPlayerQueue = true; showsPlayer = true }, onFloat: floatPlayer)
                 }
@@ -88,13 +81,9 @@ struct RoomWorkspaceView: View {
             .overlay(alignment: .bottom) {
                 if let message = room.statusMessage {
                     Text(message).font(.system(size: 12)).padding(.horizontal, 18).padding(.vertical, 12)
-                        .background(palette.raised, in: Capsule()).padding(.bottom, showsPlayer || isFloating ? 18 : 116)
+                        .background(palette.raised, in: Capsule()).padding(.bottom, showsPlayer || isFloating ? 18 : room.currentTrack == nil ? 62 : 116)
                         .accessibilityAddTraits(.updatesFrequently).allowsHitTesting(false)
                 }
-            }.onChange(of: geometry.size.width) { _, width in
-                #if os(macOS)
-                if RoomLayout.devices(width: width) == .summary { showsDevices = false }
-                #endif
             }
         }.background(palette.background).foregroundStyle(palette.text)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsPlayer)
@@ -151,48 +140,123 @@ struct RoomWorkspaceView: View {
         #endif
     }
 
-    private func header(presentation: RoomLayout.DevicePresentation) -> some View {
-        HStack(spacing: 12) {
+    private func header(wide: Bool) -> some View {
+        HStack(spacing: wide ? 16 : 8) {
             if model.accountPage != nil {
-                Button { model.accountPage = nil; model.workspaceSection = .home } label: { Label("Home", systemImage: "chevron.left") }
-                    .font(.system(size: 13)).buttonStyle(NativeButtonStyle(palette: palette))
-                    .accessibilityIdentifier("account-back-home")
+                Button { model.accountPage = nil } label: {
+                    Label("Back", systemImage: "chevron.left").frame(minHeight: 44)
+                }
+                .font(.subheadline).buttonStyle(NativeButtonStyle(palette: palette))
+                .accessibilityIdentifier("account-back-home")
             } else {
-                #if os(macOS)
-                Text(model.workspaceSection.rawValue).font(.system(size: 15, weight: .medium))
-                #endif
-            }
-            if showsHeaderRoomCode, let code = model.roomID ?? room.roomID {
-                Button { copyRoomCode(code) } label: {
-                    HStack(spacing: 8) {
-                        Text(code).font(.system(size: 12, weight: .medium, design: .monospaced))
-                        Image(systemName: copied ? "checkmark" : "square.on.square").font(.system(size: 11))
-                    }.padding(8).background(palette.panel, in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(NativeButtonStyle(palette: palette)).help(copied ? "Copied room code" : "Copy room code")
-                    .accessibilityLabel(copied ? "Room code copied" : "Copy room code \(code)")
-                    .task(id: copied) { guard copied else { return }; try? await Task.sleep(for: .seconds(2)); if !Task.isCancelled { copied = false } }
-            }
-            Spacer(minLength: 0)
-            #if os(macOS)
-            if presentation != .summary {
-                Button { showsDevices.toggle() } label: {
-                    Label("Devices · \(room.participants.count)", systemImage: "hifispeaker.and.homepod").font(.system(size: 12)).padding(8)
-                        .background(showsDevices ? palette.raised : .clear, in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(NativeButtonStyle(palette: palette)).accessibilityAddTraits(showsDevices ? .isSelected : [])
-            } else { Text("\(room.participants.count) devices").font(.system(size: 12)).foregroundStyle(palette.secondary) }
-            #else
-            Button { showsDevices = true } label: {
-                Label("\(room.participants.count)", systemImage: "hifispeaker.and.homepod")
-                    .font(.system(size: 13)).frame(minWidth: 44, minHeight: 44)
-            }.buttonStyle(NativeButtonStyle(palette: palette)).accessibilityLabel("Open connected devices")
-            #endif
-            RoomConnectionBadge(room: room, palette: palette)
-            if room.connection == .failed {
-                Button("Reconnect", action: room.reconnect).font(.system(size: 12))
+                HStack(spacing: 8) {
+                    BrandMark(palette: palette).frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+                    if wide { Text("SyncBeats").font(.subheadline.weight(.semibold)) }
+                }
+                if let code = model.roomID ?? room.roomID {
+                    roomMenu(code)
+                }
             }
 
+            Spacer(minLength: 0)
+            if room.connection == .failed {
+                Button(action: room.reconnect) {
+                    Group {
+                        if wide { Label("Reconnect", systemImage: "arrow.clockwise") }
+                        else { Image(systemName: "arrow.clockwise") }
+                    }.frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(NativeButtonStyle(palette: palette))
+                .accessibilityLabel("Reconnect to room")
+            }
+            Button { showsDevices.toggle() } label: {
+                HStack(spacing: 7) {
+                    Circle().fill(room.isLocalMode ? palette.quiet : room.canControl ? palette.ready : palette.quiet).frame(width: 6, height: 6)
+                    if room.isLocalMode {
+                        Text("Local").font(.caption)
+                    } else if !room.canControl {
+                        Text(room.connection.label).font(.caption)
+                    }
+                    Image(systemName: room.playOnThisDevice ? "hifispeaker.and.homepod" : "speaker.slash")
+                    if wide {
+                        Text(room.isLocalMode ? "Room off" : room.participants.count == 1 ? "1 device" : "\(room.participants.count) devices")
+                    } else { Text(room.isLocalMode ? "Off" : room.participants.count.formatted()).monospacedDigit() }
+                }
+                    .font(.subheadline)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 44, minHeight: 36)
+                    .background(showsDevices ? palette.raised : .clear, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(NativeButtonStyle(palette: palette))
+            .help("Connected devices & playback mode")
+            .accessibilityLabel("Connected devices")
+            .accessibilityValue(room.isLocalMode ? "Local mode, room off" : "\(room.connection.label), \(room.participants.count) devices")
+            .accessibilityAddTraits(showsDevices ? .isSelected : [])
+            AccountMenu(model: model, room: room, palette: palette)
+        }
+        .alert("Join a room", isPresented: $showsJoinRoom) {
+            TextField("Six-digit room code", text: $roomCode)
+            Button("Cancel", role: .cancel) {}
+            Button("Join") {
+                joiningRoom = true
+                Task {
+                    defer { joiningRoom = false }
+                    do { try await model.joinRoom(code: roomCode) }
+                    catch { joinError = error.localizedDescription }
+                }
+            }
+        }
+        .alert("Couldn't join room", isPresented: Binding(
+            get: { joinError != nil }, set: { if !$0 { joinError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(joinError ?? "")
         }
     }
+    private func roomMenu(_ code: String) -> some View {
+        Menu {
+            Button("Copy room code", systemImage: "square.on.square") { copyRoomCode(code) }
+            Button("Join a room", systemImage: "person.badge.plus") {
+                roomCode = ""
+                showsJoinRoom = true
+            }.disabled(joiningRoom)
+            if model.personalRoomID != code {
+                Button("Return to my room", systemImage: "house") {
+                    Task { await model.returnToPersonalRoom() }
+                }.disabled(joiningRoom)
+            }
+            Divider()
+            Button(room.playOnThisDevice ? "Mute this device (stay in room)" : "Play audio on this device",
+                   systemImage: room.playOnThisDevice ? "speaker.slash" : "speaker.wave.2") {
+                room.setPlayOnThisDevice(!room.playOnThisDevice)
+            }
+            Button(room.isLocalMode ? "Turn room back on" : "Turn room off · Play locally",
+                   systemImage: room.isLocalMode ? "antenna.radiowaves.left.and.right" : "wifi.slash") {
+                room.setLocalMode(!room.isLocalMode)
+            }
+        } label: {
+            Text(copied ? "Copied \(code)" : room.isLocalMode ? "Local" : "Room \(code)")
+                .font(.caption.monospacedDigit().weight(.medium))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: true, vertical: false)
+        .help(copied ? "Copied room code" : "Room options")
+        .accessibilityLabel(copied ? "Room code copied" : "Room options for \(code)")
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { copied = false }
+        }
+    }
+
     private var deviceRail: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack {
@@ -203,29 +267,76 @@ struct RoomWorkspaceView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle(isOn: Binding(get: { !room.isLocalMode }, set: { room.setLocalMode(!$0) })) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Room sync").font(.system(size: 13, weight: .medium))
+                                Text(room.isLocalMode ? "Room is off — playing locally on this device" : "Turn off to leave the room and play locally")
+                                    .font(.system(size: 11)).foregroundStyle(palette.quiet)
+                            }
+                        }
+                        .toggleStyle(.switch).tint(palette.gold)
+                        .accessibilityIdentifier("toggle-room-sync")
+
+                        Rectangle().fill(palette.line).frame(height: 1)
+
+                        Toggle(isOn: Binding(get: { room.playOnThisDevice }, set: { room.setPlayOnThisDevice($0) })) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Play on this device").font(.system(size: 13, weight: .medium))
+                                Text(room.playOnThisDevice ? "Outputting room audio on this \(NativeDevice.thisDevice)" : "Silenced here — room keeps playing for others")
+                                    .font(.system(size: 11)).foregroundStyle(palette.quiet)
+                            }
+                        }
+                        .toggleStyle(.switch).tint(palette.gold)
+                        .accessibilityIdentifier("toggle-play-on-device")
+                    }
+                    .padding(12)
+                    .background(palette.raised, in: RoundedRectangle(cornerRadius: 12))
+
+                    if !room.isLocalMode {
+                        RoomPlaybackGraph(room: room, palette: palette)
+                            .id(room.playbackEpoch)
+                    }
                     ForEach(room.participants) { participant in
                         let own = participant.id == room.ownSocketID
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: own ? NativeDevice.symbol : participant.deviceSymbol).font(.system(size: 18)).foregroundStyle(palette.secondary).frame(width: 26)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(participant.displayName).font(.system(size: 13, weight: .medium)).lineLimit(2)
-                                Text(own ? (room.localAudioSuspended ? "Audio interrupted · tap Play to resume" : room.audio.loading ? "Preparing audio · \(NativeDevice.thisDevice)" : room.audio.error != nil ? "Audio unavailable · \(NativeDevice.thisDevice)" : "Local playback · \(NativeDevice.thisDevice)") : participant.isReady ? "Ready to play" : participant.isBlocked == true ? "Enable audio on this device" : "Preparing audio")
+                                Text(own ? (!room.playOnThisDevice ? "Audio off on this device · \(NativeDevice.thisDevice)" : room.localAudioSuspended ? "Audio interrupted · tap Play to resume" : room.audio.loading ? "Preparing audio · \(NativeDevice.thisDevice)" : room.audio.error != nil ? "Audio unavailable · \(NativeDevice.thisDevice)" : "Local playback · \(NativeDevice.thisDevice)") : participant.isMuted == true ? "Not playing on this device" : participant.isReady ? "Ready to play" : participant.isBlocked == true ? "Enable audio on this device" : "Preparing audio")
                                     .font(.system(size: 11)).foregroundStyle(palette.quiet)
                                 if !own {
                                     RoomDeviceConnectionStatus(participantID: participant.id, room: room, palette: palette)
                                     RoomDeviceVolume(participant: participant, room: room, palette: palette)
                                 }
-                                RoomDeviceTelemetryView(participant: participant, room: room, palette: palette)
+
                                 RoomAudioOutputsView(participant: participant, room: room, palette: palette).padding(.top, 4)
                             }.frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                        }.padding(12).background(palette.raised, in: RoundedRectangle(cornerRadius: 12))
                     }
-                    if room.participants.isEmpty { Text("Join this room from another device to listen together.").font(.system(size: 13)).foregroundStyle(palette.secondary) }
+                    if !room.isLocalMode && room.participants.isEmpty { Text("Join this room from another device to listen together.").font(.system(size: 13)).foregroundStyle(palette.secondary) }
                 }
             }
-            RoomConnectionBadge(room: room, palette: palette)
-        }.padding(20).background(palette.panel).overlay(alignment: .leading) { Rectangle().fill(palette.line).frame(width: 1) }
+        }.padding(16).background(palette.panel).overlay(alignment: .leading) { Rectangle().fill(palette.line).frame(width: 1) }
     }
+    @ViewBuilder private var collectionHome: some View {
+        if model.isLoadingRoom || model.roomID == nil {
+            openingRoom
+        } else {
+            RoomHomeView(room: room, palette: palette, onRefresh: {
+                await library.invalidate()
+                await room.loadListeningHistory()
+                await room.loadMusicInterests()
+            }, isRefreshing: library.managementBusy || room.isLoadingHistory || room.isLoadingMusicInterests, onSaveSong: { result in
+                Task {
+                    await library.save(result)
+                    if let error = library.error { room.errorMessage = error }
+                    else { room.statusMessage = library.message }
+                }
+            }, savedSongIDs: library.savedYoutubeIDs, librarySongs: library.songs, accountID: model.account?.id ?? "")
+        }
+    }
+
     private var openingRoom: some View {
         VStack(spacing: 20) {
             if model.isLoadingRoom { NativeLoader(title: "Opening your room", detail: "Getting your shared queue ready", palette: palette) }

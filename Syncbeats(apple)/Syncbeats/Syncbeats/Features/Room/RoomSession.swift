@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 import SocketIO
 #if os(iOS)
@@ -12,11 +13,15 @@ final class RoomSession {
     private(set) var connection: RoomConnectionState = .idle
     private(set) var roomID: String?
     private(set) var queue: [RoomTrack] = []
+    private var roomInstanceID: String?
+    private var queueVersion: Int?
     private(set) var participants: [RoomParticipant] = []
     private(set) var currentTrackURL: String?
     private(set) var isPlaying = false
     private(set) var pendingPlay = false
     private(set) var localAudioSuspended = false
+    private(set) var playOnThisDevice = true
+    private(set) var isLocalMode = false
     private(set) var shuffle = false
     private(set) var repeatMode = "off"
     private(set) var autoplayEnabled = true
@@ -34,6 +39,8 @@ final class RoomSession {
     var musicInterestsError: String?
     @ObservationIgnored private var musicInterestsGeneration = UUID()
 
+    @ObservationIgnored private var lastLoggedTrackID: String?
+    private(set) var recentSearches: [String] = []
     private(set) var listeningHistory: [RoomSearchResult] = []
     private(set) var recentRoomTracks: [RoomTrack] = []
     private(set) var isLoadingDiscovery = false
@@ -56,7 +63,7 @@ final class RoomSession {
     @ObservationIgnored private var credentials: RoomCredentials?
     @ObservationIgnored private var deviceIdentityAnnounced = false
     @ObservationIgnored private var receivedAt = Date()
-    private var playbackEpoch: Double?
+    private(set) var playbackEpoch: Double?
     private var playbackOffset: Double = 0
     private var playbackInstanceID: String?
     private var serverOffset: Double = 0
@@ -72,7 +79,12 @@ final class RoomSession {
     private var cloudNetwork = NativeNetworkSamples()
     private var participantTelemetry: [String: (value: ParticipantTelemetryReport, uptime: TimeInterval)] = [:]
     @ObservationIgnored private var clockTask: Task<Void, Never>?
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var previousPath: (reachable: Bool, hasLAN: Bool)?
     @ObservationIgnored private var driftTask: Task<Void, Never>?
+    @ObservationIgnored private var localLoopTask: Task<Void, Never>?
+    @ObservationIgnored private var localAutoplayTask: Task<Void, Never>?
+    @ObservationIgnored private var localCanonicalQueue: [RoomTrack]?
     @ObservationIgnored private var syncProbes: [Int: NativeClockStamp] = [:]
     @ObservationIgnored private var syncSamples: [(offset: Double, rtt: Double)] = []
     @ObservationIgnored private var syncSequence = 0
@@ -102,7 +114,7 @@ final class RoomSession {
     func duration(for track: RoomTrack) -> Double? {
         measuredDurations[YouTubeIdentity.key(for: track.trackUrl)] ?? track.playableDuration
     }
-    var canControl: Bool { connection == .connected }
+    var canControl: Bool { isLocalMode || connection == .connected }
     var ownSocketID: String? { socket?.sid }
 
     /// Display and audio share the same server epoch and measured clock offset.
@@ -119,10 +131,13 @@ final class RoomSession {
     }
 
     func connect(_ credentials: RoomCredentials) {
-        if self.credentials == credentials, connection != .failed, connection != .idle { return }
+        if !isLocalMode, self.credentials == credentials, connection != .failed, connection != .idle { return }
+        let savedPlayOnDevice = playOnThisDevice
         disconnect()
+        playOnThisDevice = savedPlayOnDevice
         self.credentials = credentials
         audio.configureHybrid(hybrid)
+        watchNetworkPath()
         audio.onOutputsChanged = { [weak self] reschedule in
             guard let self else { return }
             if self.deviceIdentityAnnounced { self.announceAudioOutputs() }
@@ -164,6 +179,7 @@ final class RoomSession {
             self.connection = .connecting
             self.deviceIdentityAnnounced = false
             self.errorMessage = nil
+            self.audio.clearNetworkFailure()
             NativeDiagnostics.info("Socket", "Connected; joining room")
             self.socket?.emit("room:join", ["roomId": credentials.roomID,
                 "displayName": credentials.displayName + " · " + NativeDevice.name, "userId": credentials.userID,
@@ -173,6 +189,7 @@ final class RoomSession {
         socket.on(clientEvent: .disconnect) { [weak self] _, _ in
             guard let self, self.credentials != nil, self.connection != .failed else { return }
             self.connection = .reconnecting
+            self.participants.removeAll()
             NativeDiagnostics.info("Socket", "Disconnected; reconnecting")
             self.audio.pause()
             self.hybrid.stop()
@@ -216,7 +233,7 @@ final class RoomSession {
                 do {
                     let snapshot = try JSONDecoder().decode(RoomSnapshot.self, from: JSONSerialization.data(withJSONObject: object))
                     guard snapshot.roomId == self.roomID else { return }
-                    self.apply(snapshot)
+                    self.apply(snapshot, fullSnapshot: event == "room:snapshot")
                     if !self.deviceIdentityAnnounced,
                        snapshot.participants.contains(where: { $0.socketId == self.ownSocketID }) {
                         self.deviceIdentityAnnounced = true
@@ -225,7 +242,12 @@ final class RoomSession {
                     }
                     // Exclude this Mac only while its current file is unavailable.
                     // Ready snapshots must not put a loaded player back into blocked state.
-                    if self.currentTrackURL != nil,
+                    if !self.playOnThisDevice {
+                        if let own = snapshot.participants.first(where: { $0.socketId == self.socket?.sid }),
+                           own.isBlocked != true || own.isMuted != true {
+                            self.socket?.emit("playback:blocked", ["roomId": snapshot.roomId, "blocked": true, "muted": true] as [String: Any])
+                        }
+                    } else if self.currentTrackURL != nil,
                        self.audio.loadedKey != self.currentTrackURL.map(YouTubeIdentity.key(for:)),
                        let own = snapshot.participants.first(where: { $0.socketId == self.socket?.sid }), own.isBlocked != true {
                         self.socket?.emit("playback:blocked", ["roomId": snapshot.roomId, "blocked": true] as [String: Any])
@@ -241,10 +263,29 @@ final class RoomSession {
             guard let payload = data.first as? [String: Any], payload["senderId"] as? String != "system" else { return }
             self?.waitingForSequenceTrackID = nil
         }
-        socket.on("room:queueChanged") { [weak self] _, _ in self?.resync() }
+        socket.on("room:queueChanged") { [weak self] data, _ in
+            guard let self, self.canControl, let payload = data.first else { return }
+            do {
+                let update = try JSONDecoder().decode(RoomQueueUpdate.self, from: JSONSerialization.data(withJSONObject: payload))
+                self.apply(update)
+            } catch {
+                NativeDiagnostics.failure("Socket", "Decode room queue", error: error)
+                self.resync()
+            }
+        }
         socket.on("room:trackSet") { [weak self] _, _ in self?.resync() }
+        socket.on("room:joinPendingApproval") { [weak self] _, _ in
+            self?.errorMessage = "Waiting for the host to approve your request."
+        }
         socket.on("room:participantJoined") { [weak self] _, _ in self?.resync() }
-        socket.on("room:participantLeft") { [weak self] _, _ in self?.resync() }
+        socket.on("room:participantLeft") { [weak self] data, _ in
+            guard let self else { return }
+            if let id = data.first as? String {
+                self.participants.removeAll { $0.id == id }
+                self.participantTelemetry.removeValue(forKey: id)
+            }
+            self.resync()
+        }
         socket.on("room:joinPendingApproval") { [weak self] _, _ in self?.connection = .awaitingApproval }
         for event in ["room:notFound", "room:joinDenied", "room:kicked"] {
             socket.on(event) { [weak self] data, _ in
@@ -262,12 +303,20 @@ final class RoomSession {
     }
 
     func disconnect() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        previousPath = nil
         hybrid.stop()
         resetTelemetry()
         audioPlaybackInstanceID = nil; audioPlaybackEpoch = nil; finishedTrack = nil; serverHasCurrentTrack = false
         preparingLibraryPlayback = false
         clockTask?.cancel(); clockTask = nil
         driftTask?.cancel(); driftTask = nil
+        localLoopTask?.cancel(); localLoopTask = nil
+        localAutoplayTask?.cancel(); localAutoplayTask = nil
+        localCanonicalQueue = nil
+        isLocalMode = false
+        playOnThisDevice = true
         syncProbes = [:]; syncSamples = []; serverOffset = 0; playbackEpoch = nil
         audio.reset()
         audio.stopMonitoringOutputs()
@@ -281,6 +330,8 @@ final class RoomSession {
         musicFeed = nil; musicCatalog = nil; musicInterestsError = nil
         isLoadingMusicInterests = false; isSavingMusicInterests = false
         recommendations = []
+        lastLoggedTrackID = nil
+        recentSearches = []
         listeningHistory = []
         recentRoomTracks = []
         discoveryError = nil
@@ -299,6 +350,8 @@ final class RoomSession {
         roomID = nil
         connection = .idle
         queue = []
+        roomInstanceID = nil
+        queueVersion = nil
         participants = []
         currentTrackURL = nil
         isPlaying = false
@@ -323,19 +376,73 @@ final class RoomSession {
         connect(credentials)
     }
 
-    func apply(_ snapshot: RoomSnapshot) {
-        if let previous = currentTrack, previous.trackUrl != snapshot.trackUrl, isPlaying {
+    private func watchNetworkPath() {
+        let monitor = NWPathMonitor()
+        let active = generation
+        monitor.pathUpdateHandler = { [weak self] path in
+            let reachable = path.status == .satisfied
+            let hasLAN = reachable && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == active else { return }
+                let previous = self.previousPath
+                guard previous?.reachable != reachable || previous?.hasLAN != hasLAN else { return }
+                self.previousPath = (reachable, hasLAN)
+                self.hybrid.setLocalPathAvailable(hasLAN)
+                if !hasLAN {
+                    self.lastLocalClock = nil
+                    self.serverOffset = self.cloudOffset
+                }
+                if previous != nil, reachable, self.canControl {
+                    self.audio.clearNetworkFailure()
+                    self.resync()
+                    self.startClockSync()
+                }
+                self.recordPlaybackState()
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: DispatchQueue(label: "in.syncbeats.room.network", qos: .utility))
+    }
+
+    @discardableResult
+    private func applyQueue(_ tracks: [RoomTrack], version: Int?) -> Bool {
+        if let queueVersion, version.map({ $0 < queueVersion }) ?? true { return false }
+        queue = tracks
+        queueVersion = version
+        return true
+    }
+
+    func apply(_ update: RoomQueueUpdate) {
+        guard !isLocalMode, canControl, update.roomId == roomID else { return }
+        guard update.roomInstanceId == roomInstanceID else { resync(); return }
+        guard applyQueue(update.queue, version: update.queueVersion) else { return }
+        if let shuffle = update.shuffle { self.shuffle = shuffle }
+        if let repeatMode = update.repeatMode { self.repeatMode = repeatMode }
+        if let autoplay = update.autoplay { self.autoplayEnabled = autoplay; self.supportsAutoplay = true }
+        hybrid.updateMembers(participants, ownID: ownSocketID ?? "", tracks: queue)
+        if let credentials { audio.prefetch(track: upcoming.first, baseURL: credentials.baseURL) }
+    }
+
+    func apply(_ snapshot: RoomSnapshot, fullSnapshot: Bool = true) {
+        if fullSnapshot || roomInstanceID == nil {
+            if roomInstanceID != snapshot.roomInstanceId { queueVersion = nil }
+            roomInstanceID = snapshot.roomInstanceId
+        }
+        guard snapshot.roomInstanceId == roomInstanceID else { return }
+        let previous = currentTrack
+        guard applyQueue(snapshot.queue, version: snapshot.queueVersion) else { return }
+        if connection == .connecting || connection == .reconnecting { errorMessage = nil }
+        if let previous, previous.trackUrl != snapshot.trackUrl, isPlaying {
             recentRoomTracks = [previous] + recentRoomTracks.filter { $0.id != previous.id }
             recentRoomTracks = Array(recentRoomTracks.prefix(6))
         }
         roomID = snapshot.roomId
-        queue = snapshot.queue
         participants = snapshot.participants
         let memberIDs = Set(participants.map(\.id))
         participantTelemetry = participantTelemetry.filter { memberIDs.contains($0.key) }
-        hybrid.updateMembers(snapshot.participants, ownID: ownSocketID ?? "", tracks: snapshot.queue)
+        hybrid.updateMembers(snapshot.participants, ownID: ownSocketID ?? "", tracks: queue)
         serverHasCurrentTrack = snapshot.trackUrl != nil
-        let finishedSelection = snapshot.trackUrl == nil ? finishedTrack.flatMap { finished in snapshot.queue.first { $0.id == finished.id } } : nil
+        let finishedSelection = snapshot.trackUrl == nil ? finishedTrack.flatMap { finished in queue.first { $0.id == finished.id } } : nil
         currentTrackURL = snapshot.trackUrl ?? finishedSelection?.trackUrl
         isPlaying = snapshot.isPlaying ?? (snapshot.state.lowercased() == "playing")
         pendingPlay = snapshot.pendingPlay ?? false
@@ -375,6 +482,11 @@ final class RoomSession {
     func retryAudio() { audio.reset(); synchronizeAudio() }
     func recoverAudioOutput() { audio.rebuildOutput(); synchronizeAudio() }
     func returnToForeground() {
+        if isLocalMode {
+            startLocalLoop()
+            synchronizeAudio()
+            return
+        }
         hybrid.setForeground(true)
         guard credentials != nil else { return }
         if canControl {
@@ -399,6 +511,9 @@ final class RoomSession {
             "position": position(), "updatedAt": Date().timeIntervalSince1970
         ]
         var diagnostic = state
+        diagnostic["roomID"] = roomID
+        diagnostic["backendHost"] = credentials?.baseURL.host()
+        diagnostic["queueVersion"] = queueVersion
         diagnostic["renderedPosition"] = audio.renderedPosition() ?? -1
         diagnostic["correctionCount"] = audio.correctionCount
         diagnostic["lastCorrectionMS"] = audio.lastCorrectionMS
@@ -416,23 +531,31 @@ final class RoomSession {
     }
 
     private func synchronizeAudio() {
-        guard !localAudioSuspended else { audio.pause(); return }
+        guard playOnThisDevice, !localAudioSuspended else { audio.pause(); return }
         guard let credentials, let track = currentTrack else { audio.reset(); return }
         audio.onLoaded = { [weak self] key, duration in
             guard let self, self.currentTrackURL.map(YouTubeIdentity.key(for:)) == key else { return }
             self.measuredDurations[key] = duration
             self.recordPlaybackState()
-            self.emit("room:clientReady", ["isReady": true, "trackUrl": self.currentTrackURL ?? ""])
+            if !self.isLocalMode {
+                self.emit("room:clientReady", ["isReady": true, "trackUrl": self.currentTrackURL ?? ""])
+            }
             self.followAudio()
         }
         audio.onFailure = { [weak self] message in
             self?.errorMessage = message
             self?.recordPlaybackState()
-            self?.emit("playback:blocked", ["blocked": true])
+            if self?.isLocalMode == false {
+                self?.emit("playback:blocked", ["blocked": true])
+            }
         }
         audio.onEnded = { [weak self] in
             guard let self, self.isPlaying else { return }
             self.finishedTrack = self.currentTrack
+            if self.isLocalMode {
+                self.handleLocalTrackEnded()
+                return
+            }
             if self.preparingSequence && self.autoplayEnabled && self.repeatMode != "track",
                let current = self.currentTrack,
                let index = self.queue.firstIndex(where: { $0.id == current.id }),
@@ -445,25 +568,27 @@ final class RoomSession {
         if audio.failedKey == YouTubeIdentity.key(for: track.trackUrl) { return }
         audio.prepare(track: track, baseURL: credentials.baseURL)
         if audio.loadedKey == YouTubeIdentity.key(for: track.trackUrl) {
-            // Reconnect resets server readiness flags even when our file is still loaded.
-            if let local = participants.first(where: { $0.id == socket?.sid }), !local.isReady {
-                emit("room:clientReady", ["isReady": true, "trackUrl": currentTrackURL ?? ""])
-            } else if let local = participants.first(where: { $0.id == socket?.sid }), local.isBlocked == true {
-                emit("playback:blocked", ["blocked": false])
+            if !isLocalMode {
+                // Reconnect resets server readiness flags even when our file is still loaded.
+                if let local = participants.first(where: { $0.id == socket?.sid }), !local.isReady {
+                    emit("room:clientReady", ["isReady": true, "trackUrl": currentTrackURL ?? ""])
+                } else if let local = participants.first(where: { $0.id == socket?.sid }), local.isBlocked == true {
+                    emit("playback:blocked", ["blocked": false])
+                }
             }
             followAudio()
         }
     }
 
     private func announceAudioOutputs() {
-        guard let roomID, socket?.status == .connected else { return }
+        guard !isLocalMode, let roomID, socket?.status == .connected else { return }
         socket?.emit("room:updateDevice", ["roomId": roomID, "deviceName": NativeDevice.name, "deviceType": NativeDevice.type,
                                           "audioOutputs": audio.outputs.filter { $0.output.type != .builtIn }.map { $0.output.announcement }] as [String: Any])
     }
 
     private func followAudio(force: Bool = false) {
-        guard canControl, !localAudioSuspended else { audio.pause(); return }
-        if let local = participants.first(where: { $0.id == socket?.sid }) { audio.setVolume(local.volume ?? 100) }
+        guard canControl, playOnThisDevice, !localAudioSuspended else { audio.pause(); return }
+        if !isLocalMode, let local = participants.first(where: { $0.id == socket?.sid }) { audio.setVolume(local.volume ?? 100) }
         let playing = isPlaying && !pendingPlay
         let newInstance = playing && (playbackInstanceID != audioPlaybackInstanceID || playbackEpoch != audioPlaybackEpoch)
         if playing { audioPlaybackInstanceID = playbackInstanceID; audioPlaybackEpoch = playbackEpoch }
@@ -498,9 +623,29 @@ final class RoomSession {
                 let now = NativeClockStamp.now()
                 if self.lastLocalClock?.isFresh(at: now, maxAge: 18) != true { self.serverOffset = self.cloudOffset }
                 self.followAudio()
+                self.recordRenderedListen()
                 self.reportTelemetry(at: now)
                 self.recordPlaybackState()
             }
+        }
+    }
+
+    private func recordRenderedListen() {
+        guard isPlaying, !pendingPlay, !localAudioSuspended, let credentials, let track = currentTrack,
+              lastLoggedTrackID != track.id, let videoID = YouTubeIdentity.id(in: track.trackUrl),
+              audio.loadedKey == YouTubeIdentity.key(for: track.trackUrl),
+              let position = audio.renderedPosition(maxSampleAge: 0.5), position >= 2 else { return }
+        lastLoggedTrackID = track.id
+        let active = generation
+        Task {
+            do {
+                try await RoomHomeAPI(credentials: credentials, http: http).logListen(track, youtubeID: videoID)
+                guard generation == active, lastLoggedTrackID == track.id else { return }
+                let result = RoomSearchResult(url: "https://www.youtube.com/watch?v=\(videoID)", title: track.title,
+                                              thumbnail: track.thumbnail, albumArt: track.albumArt,
+                                              uploaderName: track.artist, duration: track.durationSec)
+                listeningHistory = Array(([result] + listeningHistory.filter { $0.id != result.id }).prefix(20))
+            } catch { NativeDiagnostics.failure("History", "Save listen", error: error) }
         }
     }
 
@@ -640,25 +785,138 @@ final class RoomSession {
         localAudioSuspended = false
         retryAudio() // Rebuild the route, then follow the current server position.
     }
+    /// AirPlay-style per-device output toggle: keeps this device connected to the room
+    /// while silencing local speakers and letting other room devices play without waiting.
+    func setPlayOnThisDevice(_ enabled: Bool) {
+        guard playOnThisDevice != enabled else { return }
+        playOnThisDevice = enabled
+        if !enabled {
+            audio.pause()
+            if !isLocalMode && connection == .connected {
+                emit("playback:blocked", ["blocked": true, "muted": true])
+            }
+            statusMessage = "Audio off on \(NativeDevice.thisDevice)"
+        } else {
+            localAudioSuspended = false
+            if !isLocalMode && connection == .connected {
+                emit("playback:blocked", ["blocked": false, "muted": false])
+            }
+            synchronizeAudio()
+            followAudio(force: true)
+            statusMessage = "Playing on \(NativeDevice.thisDevice)"
+        }
+        recordPlaybackState()
+    }
+    /// Turn the shared room completely off to listen locally on this device, or rejoin.
+    func setLocalMode(_ enabled: Bool) {
+        guard isLocalMode != enabled else { return }
+        if enabled {
+            let currentPos = position()
+            clockTask?.cancel(); clockTask = nil
+            driftTask?.cancel(); driftTask = nil
+            hybrid.stop()
+            resetTelemetry()
+            if let roomID, socket?.status == .connected { socket?.emit("room:leave", ["roomId": roomID]) }
+            socket?.removeAllHandlers()
+            manager?.disconnect()
+            socket = nil
+            manager = nil
+            participants = []
+            roomInstanceID = nil
+            queueVersion = nil
+            connection = .idle
+            serverOffset = 0
+            isLocalMode = true
+            supportsAutoplay = true
+            serverHasCurrentTrack = currentTrack != nil
+            playbackOffset = currentPos
+            positionAtReceipt = currentPos
+            receivedAt = Date()
+            pendingPlay = false
+            if isPlaying {
+                playbackEpoch = Date().timeIntervalSince1970 * 1000 - currentPos * 1000
+                playbackInstanceID = UUID().uuidString
+            } else {
+                playbackEpoch = nil
+                playbackInstanceID = nil
+            }
+            localCanonicalQueue = shuffle ? nil : queue
+            startLocalLoop()
+            synchronizeAudio()
+            if let credentials { audio.prefetch(track: upcoming.first, baseURL: credentials.baseURL) }
+            statusMessage = "Room off · playing locally"
+            recordPlaybackState()
+        } else {
+            localLoopTask?.cancel(); localLoopTask = nil
+            localAutoplayTask?.cancel(); localAutoplayTask = nil
+            localCanonicalQueue = nil
+            isLocalMode = false
+            statusMessage = "Reconnecting to room…"
+            if let credentials {
+                connect(credentials)
+            }
+        }
+    }
     func play() {
         guard canControl, currentTrack != nil else { return }
+        if isLocalMode {
+            localAudioSuspended = false
+            if !isPlaying {
+                isPlaying = true
+                pendingPlay = false
+                playbackEpoch = Date().timeIntervalSince1970 * 1000 - playbackOffset * 1000
+                playbackInstanceID = UUID().uuidString
+                synchronizeAudio()
+                followAudio(force: true)
+                recordPlaybackState()
+            }
+            return
+        }
         if !serverHasCurrentTrack, let track = currentTrack { jump(to: track); return }
         resumeLocalAudio()
         if !isPlaying && !pendingPlay { emit("playback:play") }
     }
     func pause() {
         waitingForSequenceTrackID = nil
+        localAutoplayTask?.cancel(); localAutoplayTask = nil
+        if isLocalMode {
+            if isPlaying {
+                let currentPos = position()
+                playbackOffset = currentPos
+                positionAtReceipt = currentPos
+                receivedAt = Date()
+                isPlaying = false
+                pendingPlay = false
+                playbackEpoch = nil
+                playbackInstanceID = nil
+                followAudio()
+                recordPlaybackState()
+            }
+            return
+        }
         if isPlaying || pendingPlay { emit("playback:pause") }
     }
     func togglePlayback() {
         guard currentTrack != nil else { return }
+        if isLocalMode {
+            if isPlaying { pause() } else { play() }
+            return
+        }
         if !serverHasCurrentTrack, let track = currentTrack { jump(to: track); return }
         if localAudioSuspended { play(); return }
         NativeDiagnostics.info("Playback", isPlaying || pendingPlay ? "Request pause" : "Request play")
         emit(PlaybackCommand.toggle(playing: isPlaying, pending: pendingPlay))
     }
-    func next() { waitingForSequenceTrackID = nil; emit("playback:next") }
-    func previous() { waitingForSequenceTrackID = nil; emit("playback:prev") }
+    func next() {
+        waitingForSequenceTrackID = nil
+        if isLocalMode { advanceLocalTrack(manual: true); return }
+        emit("playback:next")
+    }
+    func previous() {
+        waitingForSequenceTrackID = nil
+        if isLocalMode { stepBackLocalTrack(); return }
+        emit("playback:prev")
+    }
     func jump(to track: RoomTrack) {
         librarySequenceGeneration = UUID()
         preparingSequence = false
@@ -667,29 +925,54 @@ final class RoomSession {
     }
     private func requestJump(to track: RoomTrack) {
         if !serverHasCurrentTrack { finishedTrack = nil }
+        if isLocalMode {
+            activateLocalTrack(id: track.id, autoplay: true)
+            return
+        }
         NativeDiagnostics.info("Playback", "Request track selection")
         emit("playback:jumpTo", ["trackId": track.id])
     }
-    func remove(_ track: RoomTrack) { emit("room:removeFromQueue", ["itemId": track.id]) }
+    func remove(_ track: RoomTrack) {
+        if isLocalMode { removeLocalTrack(id: track.id); return }
+        emit("room:removeFromQueue", ["itemId": track.id])
+    }
     func toggleShuffle() {
+        if isLocalMode { toggleLocalShuffle(); return }
         NativeDiagnostics.info("Playback", "Request shuffle \(!shuffle)")
         emit("room:toggleShuffle", ["shuffle": !shuffle])
     }
     func cycleRepeat() {
         let next = repeatMode == "off" ? "all" : repeatMode == "all" ? "track" : "off"
+        if isLocalMode {
+            repeatMode = next
+            recordPlaybackState()
+            return
+        }
         NativeDiagnostics.info("Playback", "Request repeat \(next)")
         emit("room:toggleRepeat", ["repeatMode": next])
     }
     func toggleAutoplay() {
         guard canControl, supportsAutoplay else { return }
+        if isLocalMode {
+            autoplayEnabled.toggle()
+            if autoplayEnabled && isPlaying && upcoming.isEmpty && repeatMode == "off" {
+                triggerLocalAutoplay(playOnCompletion: false)
+            }
+            recordPlaybackState()
+            return
+        }
         emit("room:toggleAutoplay", ["autoplay": !autoplayEnabled])
     }
     func setParticipantVolume(_ value: Double, socketID: String) {
         guard value.isFinite else { return }
+        if isLocalMode {
+            if socketID == ownSocketID || ownSocketID == nil { audio.setVolume(value) }
+            return
+        }
         emit("room:setParticipantVolume", ["targetSocketId": socketID, "volume": min(max(value.rounded(), 0), 100)])
     }
     func setSpeakerVolume(_ value: Double, outputID: String, socketID: String) {
-        if socketID == ownSocketID {
+        if socketID == ownSocketID || isLocalMode {
             audio.setOutputVolume(value, outputID: outputID)
         } else {
             emit("room:setAudioOutputVolume", ["targetSocketId": socketID, "outputId": outputID, "volume": value])
@@ -697,10 +980,27 @@ final class RoomSession {
     }
     func seek(to seconds: Double) {
         guard seconds.isFinite, let duration else { return }
+        let clamped = min(max(0, seconds), duration)
+        if isLocalMode {
+            let replay = !isPlaying && (audio.completed || position() >= duration - 0.1)
+            playbackOffset = clamped
+            positionAtReceipt = clamped
+            receivedAt = Date()
+            if isPlaying || replay {
+                isPlaying = true
+                pendingPlay = false
+                playbackEpoch = Date().timeIntervalSince1970 * 1000 - clamped * 1000
+                playbackInstanceID = UUID().uuidString
+                synchronizeAudio()
+            }
+            followAudio(force: true)
+            recordPlaybackState()
+            return
+        }
         NativeDiagnostics.info("Playback", "Request seek at \(String(format: "%.2f", seconds))s")
         let replay = !isPlaying && (audio.completed || position() >= duration - 0.1)
         if !serverHasCurrentTrack, let track = currentTrack { jump(to: track) }
-        emit("playback:seek", ["position": min(max(0, seconds), duration) * 1000])
+        emit("playback:seek", ["position": clamped * 1000])
         if replay && serverHasCurrentTrack { emit("playback:play") }
     }
 
@@ -773,6 +1073,11 @@ final class RoomSession {
         }
     }
 
+    func songsForHome(query: String) async throws -> [RoomSearchResult] {
+        guard let credentials else { return [] }
+        return try await RoomHomeAPI(credentials: credentials, http: http).suggestions(for: query)
+    }
+
     func loadListeningHistory() async {
         guard let credentials else { return }
         let active = generation
@@ -780,17 +1085,27 @@ final class RoomSession {
         historyError = nil
         defer { if generation == active { isLoadingHistory = false } }
         do {
-            let results = try await RoomHomeAPI(credentials: credentials, http: http).history()
+            let results = try await RoomHomeAPI(credentials: credentials, http: http).recentActivity()
             guard generation == active, !Task.isCancelled else { return }
-            listeningHistory = results
+            listeningHistory = results.songs
+            recentSearches = results.searches
         } catch { if generation == active, !Task.isCancelled { historyError = error.localizedDescription } }
     }
 
     func reorder(_ track: RoomTrack, to index: Int) async {
         let firstUpcoming = currentTrack.flatMap { current in queue.firstIndex(where: { $0.id == current.id }) }.map { $0 + 1 } ?? 0
-        guard canControl, !isReordering, let credentials,
+        guard canControl, !isReordering,
               let original = queue.firstIndex(where: { $0.id == track.id }),
               original >= firstUpcoming, index >= firstUpcoming, index < queue.count, original != index else { return }
+        if isLocalMode {
+            let moved = queue.remove(at: original)
+            queue.insert(moved, at: index)
+            reindexLocalQueue()
+            if let credentials { audio.prefetch(track: upcoming.first, baseURL: credentials.baseURL) }
+            statusMessage = "Moved \(track.title) in the queue"
+            return
+        }
+        guard let credentials else { return }
         let active = generation
         isReordering = true
         defer { if generation == active { isReordering = false } }
@@ -809,23 +1124,29 @@ final class RoomSession {
 
     /// Prepare the visible library sequence before starting, so a short song can advance.
     func playLibrary(_ song: NativeLibrarySong, in songs: [NativeLibrarySong],
+                     syncShuffleMode: Bool? = nil,
                      resolve: ((NativeLibrarySong) async throws -> NativeLibrarySong)? = nil) async {
         guard let selected = song.result else { return }
         let following = songs.firstIndex(where: { $0.id == song.id })
             .map { Array(songs.dropFirst($0 + 1)) } ?? []
-        await playSequence(selected, following: following) { next in
+        await playSequence(selected, following: following, syncShuffleMode: syncShuffleMode,
+                           readyResult: { $0.result },
+                           resolve: { next in
             if let result = next.result { return result }
             return try await resolve?(next).result
-        }
+        })
     }
 
     func play(_ result: RoomSearchResult, in context: [RoomSearchResult] = []) async {
         let following = context.firstIndex(where: { $0.id == result.id })
             .map { Array(context.dropFirst($0 + 1)) } ?? []
-        await playSequence(result, following: following) { $0 }
+        await playSequence(result, following: following, syncShuffleMode: nil,
+                           readyResult: { $0 }, resolve: { $0 })
     }
 
     private func playSequence<Song>(_ selected: RoomSearchResult, following: [Song],
+                                    syncShuffleMode: Bool? = nil,
+                                    readyResult: (Song) -> RoomSearchResult?,
                                     resolve: (Song) async throws -> RoomSearchResult?) async {
         guard !preparingLibraryPlayback, let credentials, canControl else { return }
         let active = generation, sequence = UUID()
@@ -843,55 +1164,185 @@ final class RoomSession {
                 waitingForSequenceTrackID = nil
             }
         }
+        if isLocalMode {
+            await playSequenceLocal(selected, following: following, syncShuffleMode: syncShuffleMode,
+                                    readyResult: readyResult, resolve: resolve)
+            return
+        }
         do {
             let api = RoomHomeAPI(credentials: credentials, http: http)
-            let selectedTrack = try await api.enqueue(selected)
+            if let syncShuffleMode, self.shuffle != syncShuffleMode {
+                emit("room:toggleShuffle", ["shuffle": syncShuffleMode])
+            }
+            let hadCurrent = currentTrack != nil
+            let selectedTrack = try await api.enqueue(selected, mode: hadCurrent ? "next" : nil)
             guard isCurrent() else { return }
             let initialQueue = try await api.queue()
             guard isCurrent() else { return }
             guard let initialIndex = initialQueue.firstIndex(where: { $0.id == selectedTrack.id }) else { throw AuthFailure.invalidResponse }
-            if initialIndex != initialQueue.count - 1 {
-                try await api.reorder(itemID: selectedTrack.id, newIndex: initialQueue.count - 1)
+            let currentIdx = initialQueue.firstIndex(where: { $0.isCurrent == true }) ?? -1
+            let firstUpcoming = currentIdx >= 0 ? min(initialQueue.count - 1, currentIdx + 1) : initialQueue.count - 1
+            if initialIndex != firstUpcoming {
+                let target = initialIndex < firstUpcoming ? currentIdx : firstUpcoming
+                if target >= 0 && target < initialQueue.count && target != initialIndex {
+                    try await api.reorder(itemID: selectedTrack.id, newIndex: target)
+                }
             }
             guard isCurrent() else { return }
             requestJump(to: selectedTrack)
             preparingLibraryPlayback = false
             statusMessage = "Playing your selection"
+
+            var existingByKey: [String: String] = [:]
+            for track in initialQueue {
+                let key = YouTubeIdentity.key(for: track.trackUrl)
+                if existingByKey[key] == nil { existingByKey[key] = track.id }
+            }
             var queuedIDs: Set<String> = [selectedTrack.id]
+            var queuedKeys: Set<String> = [YouTubeIdentity.key(for: selected.url)]
+            var queuedCount = 1
             var skipped = 0
-            for next in following {
-                guard isCurrent() else { return }
-                do {
-                    guard let result = try await resolve(next) else { skipped += 1; continue }
-                    guard isCurrent() else { return }
-                    let item = try await api.enqueue(result)
-                    guard isCurrent() else { return }
-                    if queuedIDs.contains(item.id) { continue }
+            var pendingBatch: [RoomSearchResult] = []
+            let verifyLiveQueue = following.count <= 40
+
+            func moveExistingToEnd(_ trackID: String) async throws {
+                if verifyLiveQueue {
                     let currentQueue = try await api.queue()
                     guard isCurrent() else { return }
-                    guard let itemIndex = currentQueue.firstIndex(where: { $0.id == item.id }) else { throw AuthFailure.invalidResponse }
-                    // Append unresolved future songs after the prepared queue,
-                    // preserving any order the listener changed while loading.
+                    guard let itemIndex = currentQueue.firstIndex(where: { $0.id == trackID }) else { throw AuthFailure.invalidResponse }
                     let targetIndex = currentQueue.count - 1
-                    if itemIndex != targetIndex { try await api.reorder(itemID: item.id, newIndex: targetIndex) }
-                    guard isCurrent() else { return }
-                    // A short song can finish while the next source is resolving.
-                    // Resume only this still-current sequence, never a paused or replaced one.
-                    if waitingForSequenceTrackID != nil && autoplayEnabled {
-                        waitingForSequenceTrackID = nil
-                        requestJump(to: item)
+                    if itemIndex != targetIndex { try await api.reorder(itemID: trackID, newIndex: targetIndex) }
+                } else {
+                    try await api.reorder(itemID: trackID, newIndex: max(initialQueue.count + queuedCount, 10_000))
+                }
+                guard isCurrent() else { return }
+                if waitingForSequenceTrackID != nil && autoplayEnabled {
+                    waitingForSequenceTrackID = nil
+                    if let track = queue.first(where: { $0.id == trackID }) {
+                        requestJump(to: track)
+                    } else {
+                        let currentQueue = try await api.queue()
+                        guard isCurrent() else { return }
+                        if let track = currentQueue.first(where: { $0.id == trackID }) { requestJump(to: track) }
                     }
-                    queuedIDs.insert(item.id)
-                    statusMessage = "Playing your selection · \(queuedIDs.count) songs queued"
+                }
+                queuedIDs.insert(trackID)
+                queuedCount += 1
+                statusMessage = "Playing your selection · \(queuedCount) songs queued"
+            }
+
+            func flushBatch() async {
+                guard !pendingBatch.isEmpty, isCurrent() else { return }
+                let batch = pendingBatch
+                pendingBatch.removeAll()
+                do {
+                    if batch.count == 1 {
+                        let item = try await api.enqueue(batch[0])
+                        guard isCurrent() else { return }
+                        if queuedIDs.contains(item.id) { return }
+                        let currentQueue = try await api.queue()
+                        guard isCurrent() else { return }
+                        guard let itemIndex = currentQueue.firstIndex(where: { $0.id == item.id }) else { throw AuthFailure.invalidResponse }
+                        let targetIndex = currentQueue.count - 1
+                        if itemIndex != targetIndex { try await api.reorder(itemID: item.id, newIndex: targetIndex) }
+                        guard isCurrent() else { return }
+                        if waitingForSequenceTrackID != nil && autoplayEnabled {
+                            waitingForSequenceTrackID = nil
+                            requestJump(to: item)
+                        }
+                        queuedIDs.insert(item.id)
+                        queuedCount += 1
+                    } else {
+                        try await api.enqueueSequence(batch)
+                        guard isCurrent() else { return }
+                        if waitingForSequenceTrackID != nil && autoplayEnabled {
+                            let currentQueue = try await api.queue()
+                            guard isCurrent() else { return }
+                            if let current = currentQueue.first(where: { $0.id == selectedTrack.id }) ?? currentQueue.first(where: { $0.isCurrent == true }),
+                               let currentIndex = currentQueue.firstIndex(where: { $0.id == current.id }),
+                               currentIndex + 1 < currentQueue.count {
+                                waitingForSequenceTrackID = nil
+                                requestJump(to: currentQueue[currentIndex + 1])
+                            }
+                        }
+                        queuedCount += batch.count
+                    }
+                    statusMessage = "Playing your selection · \(queuedCount) songs queued"
                 } catch {
                     guard isCurrent() else { return }
-                    skipped += 1
-                    NativeDiagnostics.failure("Playback", "Prepare following song", error: error)
+                    skipped += batch.count
+                    NativeDiagnostics.failure("Playback", "Prepare following songs", error: error)
                 }
             }
+
+            for next in following {
+                guard isCurrent() else { return }
+                if let ready = readyResult(next) {
+                    let key = YouTubeIdentity.key(for: ready.url)
+                    if !queuedKeys.insert(key).inserted { continue }
+                    if let existingID = existingByKey[key] {
+                        if queuedIDs.contains(existingID) { continue }
+                        await flushBatch()
+                        guard isCurrent() else { return }
+                        do { try await moveExistingToEnd(existingID) }
+                        catch {
+                            guard isCurrent() else { return }
+                            skipped += 1
+                            NativeDiagnostics.failure("Playback", "Prepare following song", error: error)
+                        }
+                    } else if YouTubeIdentity.id(in: ready.url) != nil {
+                        pendingBatch.append(ready)
+                        if pendingBatch.count >= 100 { await flushBatch() }
+                    } else {
+                        await flushBatch()
+                        guard isCurrent() else { return }
+                        pendingBatch.append(ready)
+                        await flushBatch()
+                    }
+                } else {
+                    await flushBatch()
+                    guard isCurrent() else { return }
+                    do {
+                        guard let result = try await resolve(next) else { skipped += 1; continue }
+                        guard isCurrent() else { return }
+                        let key = YouTubeIdentity.key(for: result.url)
+                        if !queuedKeys.insert(key).inserted { continue }
+                        if let existingID = existingByKey[key] {
+                            if queuedIDs.contains(existingID) { continue }
+                            try await moveExistingToEnd(existingID)
+                        } else {
+                            let item = try await api.enqueue(result)
+                            guard isCurrent() else { return }
+                            if queuedIDs.contains(item.id) { continue }
+                            let currentQueue = try await api.queue()
+                            guard isCurrent() else { return }
+                            guard let itemIndex = currentQueue.firstIndex(where: { $0.id == item.id }) else { throw AuthFailure.invalidResponse }
+                            // Append unresolved future songs after the prepared queue,
+                            // preserving any order the listener changed while loading.
+                            let targetIndex = currentQueue.count - 1
+                            if itemIndex != targetIndex { try await api.reorder(itemID: item.id, newIndex: targetIndex) }
+                            guard isCurrent() else { return }
+                            // A short song can finish while the next source is resolving.
+                            // Resume only this still-current sequence, never a paused or replaced one.
+                            if waitingForSequenceTrackID != nil && autoplayEnabled {
+                                waitingForSequenceTrackID = nil
+                                requestJump(to: item)
+                            }
+                            queuedIDs.insert(item.id)
+                            queuedCount += 1
+                            statusMessage = "Playing your selection · \(queuedCount) songs queued"
+                        }
+                    } catch {
+                        guard isCurrent() else { return }
+                        skipped += 1
+                        NativeDiagnostics.failure("Playback", "Prepare following song", error: error)
+                    }
+                }
+            }
+            await flushBatch()
             guard isCurrent() else { return }
-            if skipped > 0 { statusMessage = "\(queuedIDs.count) songs queued · \(skipped) unavailable" }
-            NativeDiagnostics.info("Playback", "Prepared playback sequence: \(queuedIDs.count) songs")
+            if skipped > 0 { statusMessage = "\(queuedCount) songs queued · \(skipped) unavailable" }
+            NativeDiagnostics.info("Playback", "Prepared playback sequence: \(queuedCount) songs")
         } catch {
             guard isCurrent() else { return }
             errorMessage = error.localizedDescription
@@ -916,6 +1367,9 @@ final class RoomSession {
             let data = try await request(url: url.url!, credentials: credentials)
             guard searchGeneration == requestID, !Task.isCancelled else { return }
             searchResults = try JSONDecoder().decode([RoomSearchResult].self, from: data)
+            if musicFeed?.profile.useActivity == true && !query.lowercased().hasPrefix("http") {
+                recentSearches = Array(([query] + recentSearches.filter { $0.caseInsensitiveCompare(query) != .orderedSame }).prefix(10))
+            }
             Task { try? await RoomHomeAPI(credentials: credentials, http: http).logSearch(query) }
         } catch { if searchGeneration == requestID { errorMessage = error.localizedDescription } }
     }
@@ -926,6 +1380,12 @@ final class RoomSession {
 
     private func enqueue(_ result: RoomSearchResult, startPlayback: Bool) async {
         guard canControl, let credentials, !addingURLs.contains(result.url) else { return }
+        if isLocalMode {
+            let item = enqueueLocal(result)
+            statusMessage = "Added \(result.title) to local queue"
+            if startPlayback { jump(to: item) }
+            return
+        }
         let active = generation
         addingURLs.insert(result.url)
         errorMessage = nil
@@ -937,6 +1397,274 @@ final class RoomSession {
             if startPlayback { jump(to: item) }
             resync()
         } catch { if generation == active { errorMessage = error.localizedDescription } }
+    }
+
+    // MARK: - Local Mode Engine
+
+    private func startLocalLoop() {
+        localLoopTask?.cancel()
+        localLoopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self, self.isLocalMode else { return }
+                self.followAudio()
+                self.recordRenderedListen()
+                self.recordPlaybackState()
+            }
+        }
+    }
+
+    private func makeLocalTrack(_ result: RoomSearchResult) -> RoomTrack {
+        let yt = YouTubeIdentity.id(in: result.url)
+        let trackUrl = yt.map { "youtube:\($0)" } ?? result.url
+        return RoomTrack(id: UUID().uuidString, trackUrl: trackUrl, title: result.title,
+                         artist: result.uploaderName, thumbnail: result.thumbnail, albumArt: result.albumArt,
+                         durationSec: result.duration, isCurrent: false, queueIndex: queue.count, playedAt: nil)
+    }
+
+    @discardableResult
+    private func enqueueLocal(_ result: RoomSearchResult, insertNext: Bool = false) -> RoomTrack {
+        let key = YouTubeIdentity.key(for: result.url)
+        if let existing = queue.first(where: { YouTubeIdentity.key(for: $0.trackUrl) == key }) {
+            return existing
+        }
+        let item = makeLocalTrack(result)
+        if insertNext, let current = currentTrack, let idx = queue.firstIndex(where: { $0.id == current.id }) {
+            queue.insert(item, at: idx + 1)
+        } else {
+            queue.append(item)
+        }
+        localCanonicalQueue?.append(item)
+        reindexLocalQueue()
+        if let credentials { audio.prefetch(track: upcoming.first, baseURL: credentials.baseURL) }
+        return item
+    }
+
+    private func reindexLocalQueue() {
+        let currentID = currentTrack?.id ?? queue.first(where: { $0.isCurrent == true })?.id
+        queue = queue.enumerated().map { idx, item in
+            var copy = item
+            copy = RoomTrack(id: item.id, trackUrl: item.trackUrl, title: item.title, artist: item.artist,
+                             thumbnail: item.thumbnail, albumArt: item.albumArt, durationSec: item.durationSec,
+                             isCurrent: item.id == currentID, queueIndex: idx, playedAt: item.playedAt)
+            return copy
+        }
+    }
+
+    private func activateLocalTrack(id: String, autoplay: Bool) {
+        guard let targetIdx = queue.firstIndex(where: { $0.id == id }) else { return }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        if let cur = currentTrack, let curIdx = queue.firstIndex(where: { $0.id == cur.id }), curIdx != targetIdx {
+            let item = queue[curIdx]
+            queue[curIdx] = RoomTrack(id: item.id, trackUrl: item.trackUrl, title: item.title, artist: item.artist,
+                                      thumbnail: item.thumbnail, albumArt: item.albumArt, durationSec: item.durationSec,
+                                      isCurrent: false, queueIndex: curIdx, playedAt: item.playedAt ?? nowMs)
+        }
+        let target = queue[targetIdx]
+        queue = queue.enumerated().map { idx, item in
+            RoomTrack(id: item.id, trackUrl: item.trackUrl, title: item.title, artist: item.artist,
+                      thumbnail: item.thumbnail, albumArt: item.albumArt, durationSec: item.durationSec,
+                      isCurrent: idx == targetIdx, queueIndex: idx, playedAt: item.playedAt)
+        }
+        currentTrackURL = target.trackUrl
+        serverHasCurrentTrack = true
+        finishedTrack = nil
+        playbackOffset = 0
+        positionAtReceipt = 0
+        receivedAt = Date()
+        isPlaying = autoplay
+        pendingPlay = false
+        playbackEpoch = autoplay ? nowMs : nil
+        playbackInstanceID = autoplay ? UUID().uuidString : nil
+        synchronizeAudio()
+        followAudio(force: true)
+        if let credentials { audio.prefetch(track: upcoming.first, baseURL: credentials.baseURL) }
+        if autoplay && upcoming.isEmpty && autoplayEnabled && repeatMode == "off" {
+            triggerLocalAutoplay(playOnCompletion: false)
+        }
+        recordPlaybackState()
+    }
+
+    private func removeLocalTrack(id: String) {
+        guard let idx = queue.firstIndex(where: { $0.id == id }) else { return }
+        let wasCurrent = queue[idx].isCurrent == true
+        queue.remove(at: idx)
+        localCanonicalQueue?.removeAll { $0.id == id }
+        if !wasCurrent {
+            reindexLocalQueue()
+            if let credentials { audio.prefetch(track: upcoming.first, baseURL: credentials.baseURL) }
+            return
+        }
+        if queue.isEmpty {
+            currentTrackURL = nil; serverHasCurrentTrack = false; isPlaying = false; playbackEpoch = nil; playbackOffset = 0; audio.reset()
+        } else {
+            let nextIdx = min(idx, queue.count - 1)
+            activateLocalTrack(id: queue[nextIdx].id, autoplay: isPlaying)
+        }
+    }
+
+    private func toggleLocalShuffle() {
+        shuffle.toggle()
+        if shuffle {
+            localCanonicalQueue = queue
+            let curIdx = currentTrack.flatMap { cur in queue.firstIndex(where: { $0.id == cur.id }) } ?? -1
+            let head = Array(queue.prefix(curIdx + 1))
+            var tail = Array(queue.dropFirst(curIdx + 1))
+            tail.shuffle()
+            queue = head + tail
+        } else if let canonical = localCanonicalQueue {
+            let existingIDs = Set(queue.map(\.id))
+            let canonicalIDs = Set(canonical.map(\.id))
+            let extras = queue.filter { !canonicalIDs.contains($0.id) }
+            queue = canonical.filter { existingIDs.contains($0.id) } + extras
+            localCanonicalQueue = nil
+        }
+        reindexLocalQueue()
+        if let credentials { audio.prefetch(track: upcoming.first, baseURL: credentials.baseURL) }
+        recordPlaybackState()
+    }
+
+    private func advanceLocalTrack(manual: Bool) {
+        if !manual && repeatMode == "track", let cur = currentTrack {
+            activateLocalTrack(id: cur.id, autoplay: true)
+            return
+        }
+        let curIdx = currentTrack.flatMap { cur in queue.firstIndex(where: { $0.id == cur.id }) } ?? -1
+        if curIdx + 1 < queue.count {
+            activateLocalTrack(id: queue[curIdx + 1].id, autoplay: true)
+            return
+        }
+        if repeatMode == "all", !queue.isEmpty {
+            queue = queue.enumerated().map { idx, item in
+                RoomTrack(id: item.id, trackUrl: item.trackUrl, title: item.title, artist: item.artist,
+                          thumbnail: item.thumbnail, albumArt: item.albumArt, durationSec: item.durationSec,
+                          isCurrent: false, queueIndex: idx, playedAt: nil)
+            }
+            if shuffle { queue.shuffle() }
+            activateLocalTrack(id: queue[0].id, autoplay: true)
+            return
+        }
+        if !manual && autoplayEnabled && repeatMode == "off" {
+            isPlaying = false
+            playbackEpoch = nil
+            playbackOffset = duration ?? position()
+            positionAtReceipt = playbackOffset
+            recordPlaybackState()
+            triggerLocalAutoplay(playOnCompletion: true)
+            return
+        }
+        isPlaying = false
+        playbackEpoch = nil
+        playbackOffset = duration ?? position()
+        positionAtReceipt = playbackOffset
+        recordPlaybackState()
+    }
+
+    private func stepBackLocalTrack() {
+        guard !queue.isEmpty else { return }
+        let curIdx = currentTrack.flatMap { cur in queue.firstIndex(where: { $0.id == cur.id }) } ?? 0
+        if curIdx > 0 {
+            activateLocalTrack(id: queue[curIdx - 1].id, autoplay: true)
+        } else if repeatMode == "all" {
+            activateLocalTrack(id: queue[queue.count - 1].id, autoplay: true)
+        } else {
+            activateLocalTrack(id: queue[0].id, autoplay: true)
+        }
+    }
+
+    private func handleLocalTrackEnded() {
+        if !autoplayEnabled {
+            isPlaying = false
+            playbackEpoch = nil
+            playbackOffset = duration ?? position()
+            positionAtReceipt = playbackOffset
+            recordPlaybackState()
+            return
+        }
+        if waitingForSequenceTrackID != nil && upcoming.isEmpty {
+            isPlaying = false
+            playbackEpoch = nil
+            return
+        }
+        advanceLocalTrack(manual: false)
+    }
+
+    private func triggerLocalAutoplay(playOnCompletion: Bool) {
+        guard isLocalMode, autoplayEnabled, repeatMode == "off", upcoming.isEmpty, let credentials else { return }
+        localAutoplayTask?.cancel()
+        let active = generation
+        let seed = currentTrack
+        localAutoplayTask = Task { [weak self] in
+            guard let self else { return }
+            let api = RoomHomeAPI(credentials: credentials, http: self.http)
+            var queries: [String] = []
+            var feed = self.musicFeed
+            if feed == nil { feed = try? await api.musicFeed() }
+            if let feed {
+                queries.append(contentsOf: feed.sections.flatMap(\.picks).prefix(8).map(\.query))
+            }
+            if let artist = seed?.artist, !artist.isEmpty {
+                queries.insert("\(artist) songs", at: 0)
+            }
+            for item in self.listeningHistory.prefix(4) {
+                if let artist = item.uploaderName, !artist.isEmpty { queries.append("\(artist) songs") }
+            }
+            if queries.isEmpty { queries = ["chill indie electronic soul music"] }
+            let chosenQuery = queries.randomElement() ?? queries[0]
+            let candidates = (try? await api.suggestions(for: chosenQuery)) ?? []
+            guard !Task.isCancelled, self.generation == active, self.isLocalMode, self.autoplayEnabled, self.repeatMode == "off", self.upcoming.isEmpty else { return }
+            let existing = Set(self.queue.map { YouTubeIdentity.key(for: $0.trackUrl) })
+            let picks = candidates.shuffled().filter { !existing.contains(YouTubeIdentity.key(for: $0.url)) }.prefix(2)
+            var firstAdded: RoomTrack?
+            for pick in picks {
+                let added = self.enqueueLocal(pick)
+                if firstAdded == nil { firstAdded = added }
+            }
+            if playOnCompletion, let firstAdded {
+                self.activateLocalTrack(id: firstAdded.id, autoplay: true)
+            }
+        }
+    }
+
+    private func playSequenceLocal<Song>(_ selected: RoomSearchResult, following: [Song],
+                                         syncShuffleMode: Bool?,
+                                         readyResult: (Song) -> RoomSearchResult?,
+                                         resolve: (Song) async throws -> RoomSearchResult?) async {
+        guard !preparingLibraryPlayback, canControl else { return }
+        let active = generation, sequence = UUID()
+        librarySequenceGeneration = sequence
+        preparingLibraryPlayback = true
+        preparingSequence = !following.isEmpty
+        waitingForSequenceTrackID = nil
+        errorMessage = nil
+        func isCurrent() -> Bool { generation == active && librarySequenceGeneration == sequence && isLocalMode && !Task.isCancelled }
+        defer {
+            if generation == active && librarySequenceGeneration == sequence {
+                preparingLibraryPlayback = false
+                preparingSequence = false
+                waitingForSequenceTrackID = nil
+            }
+        }
+        if let syncShuffleMode, self.shuffle != syncShuffleMode { toggleLocalShuffle() }
+        let selectedTrack = enqueueLocal(selected, insertNext: currentTrack != nil)
+        activateLocalTrack(id: selectedTrack.id, autoplay: true)
+        preparingLibraryPlayback = false
+        statusMessage = "Playing locally"
+        var queuedCount = 1
+        for next in following {
+            guard isCurrent() else { return }
+            let resolved: RoomSearchResult?
+            if let ready = readyResult(next) { resolved = ready }
+            else { resolved = try? await resolve(next) }
+            guard isCurrent(), let result = resolved else { continue }
+            let item = enqueueLocal(result)
+            if waitingForSequenceTrackID != nil && autoplayEnabled {
+                waitingForSequenceTrackID = nil
+                activateLocalTrack(id: item.id, autoplay: true)
+            }
+            queuedCount += 1
+            statusMessage = "Playing locally · \(queuedCount) songs queued"
+        }
     }
 
     private func request(url: URL, credentials: RoomCredentials, body: [String: Any]? = nil) async throws -> Data {

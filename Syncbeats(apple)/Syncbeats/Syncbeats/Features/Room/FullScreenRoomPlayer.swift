@@ -240,8 +240,33 @@ struct FullScreenRoomPlayer: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Your sound, together.").font(.system(size: 22, weight: .semibold))
-                Text("\(room.participants.count) connected devices").font(.system(size: 12)).foregroundStyle(palette.secondary)
-                NativeHybridConnectionView(room: room, palette: palette)
+                Text(room.isLocalMode ? "Playing locally · Room off" : "\(room.participants.count) connected devices")
+                    .font(.system(size: 12)).foregroundStyle(palette.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle(isOn: Binding(get: { !room.isLocalMode }, set: { room.setLocalMode(!$0) })) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Room sync").font(.system(size: 13, weight: .medium))
+                            Text(room.isLocalMode ? "Room is off — playing locally on this device" : "Turn off to leave the room and play locally")
+                                .font(.system(size: 11)).foregroundStyle(palette.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch).tint(palette.gold)
+                    Rectangle().fill(palette.line).frame(height: 1)
+                    Toggle(isOn: Binding(get: { room.playOnThisDevice }, set: { room.setPlayOnThisDevice($0) })) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Play on this device").font(.system(size: 13, weight: .medium))
+                            Text(room.playOnThisDevice ? "Outputting audio on this \(NativeDevice.thisDevice)" : "Silenced here — room keeps playing for others")
+                                .font(.system(size: 11)).foregroundStyle(palette.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch).tint(palette.gold)
+                }
+                .padding(16).background(palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                if !room.isLocalMode {
+                    NativeHybridConnectionView(room: room, palette: palette)
+                    RoomPlaybackGraph(room: room, palette: palette)
+                        .id(room.playbackEpoch)
+                }
                 ForEach(room.participants) { participant in
                     let own = participant.id == room.ownSocketID
                     VStack(spacing: 14) {
@@ -255,17 +280,18 @@ struct FullScreenRoomPlayer: View {
                                 }
                             }
                             Spacer()
-                            Text(participant.isBlocked == true ? "Blocked" : participant.isReady ? "Ready" : "Preparing")
+                            Text(participant.isMuted == true ? "Muted" : participant.isBlocked == true ? "Blocked" : participant.isReady ? "Ready" : "Preparing")
                                 .font(.system(size: 11)).foregroundStyle(palette.secondary)
                         }
-                        RoomDeviceTelemetryView(participant: participant, room: room, palette: palette)
-                            .padding(.leading, 48)
+
                         RoomDeviceVolume(participant: participant, room: room, palette: palette).tint(palette.gold)
                         RoomAudioOutputsView(participant: participant, room: room, palette: palette).padding(.leading, 48)
                     }.padding(16).background(palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
                 }
-                Button { copyCode() } label: { Label("Copy room code to connect a device", systemImage: "plus").font(.system(size: 12)).frame(maxWidth: .infinity).padding(14) }
-                    .buttonStyle(NativeButtonStyle(palette: palette)).disabled(room.roomID == nil)
+                if !room.isLocalMode {
+                    Button { copyCode() } label: { Label("Copy room code to connect a device", systemImage: "plus").font(.system(size: 12)).frame(maxWidth: .infinity).padding(14) }
+                        .buttonStyle(NativeButtonStyle(palette: palette)).disabled(room.roomID == nil)
+                }
             }
         }
     }

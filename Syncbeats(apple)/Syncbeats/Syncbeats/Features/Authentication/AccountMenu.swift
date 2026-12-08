@@ -11,11 +11,10 @@ struct AccountMenu: View {
     var body: some View {
         Button { isOpen.toggle() } label: {
             AccountMonogram(name: model.account?.name ?? "", palette: palette, size: 32)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        #if os(iOS)
-        .frame(minWidth: 44, minHeight: 44)
-        #endif
         .accessibilityIdentifier("account-menu-button")
         .accessibilityLabel("Account menu for \(model.account?.name ?? "your account")")
         .accessibilityValue(isOpen ? "Open" : "Closed")

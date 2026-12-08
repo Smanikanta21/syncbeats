@@ -190,7 +190,7 @@ struct RoomStateVerification {
         floating.show(room: room, palette: NativePalette(light: false), onExpand: { _ in }, onClose: { closeCount += 1 })
         let player = FullScreenPlayerController()
         let originalPresentation = NSApp.presentationOptions
-        player.show(room: room)
+        player.show(room: room, light: false)
         let playerWindow = NSApp.windows.first { $0.identifier?.rawValue == "syncbeats.full-screen-player" && $0.isVisible }
         check(playerWindow != nil && playerWindow?.frame == playerWindow?.screen?.frame,
               "Opened full-screen player fills its screen frame including the top menu strip")
@@ -199,6 +199,17 @@ struct RoomStateVerification {
         player.close()
         check(playerWindow?.isVisible == false && NSApp.presentationOptions == originalPresentation,
               "Closing full-screen player restores the previous system-bar presentation")
+        let owner = NSWindow(contentRect: NSRect(x: 20, y: 20, width: 520, height: 420),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        owner.isReleasedWhenClosed = false
+        owner.makeKeyAndOrderFront(nil)
+        owner.makeMain()
+        player.show(room: room, light: false)
+        let ownedPlayer = NSApp.windows.first { $0.identifier?.rawValue == "syncbeats.full-screen-player" && $0.isVisible }
+        check(ownedPlayer != nil && !owner.styleMask.contains(.fullScreen), "Opening the player leaves the workspace in its original Space")
+        owner.close()
+        check(ownedPlayer?.isVisible == false && NSApp.presentationOptions == originalPresentation,
+              "Closing the workspace dismisses its player and restores system bars")
         let firstPanel = NSApp.windows.first { $0.title == "SyncBeats player" && $0.isVisible }
         check(firstPanel != nil && firstPanel!.level == .floating, "Floating player stays above ordinary windows")
         check(!(firstPanel as? NSPanel)!.hidesOnDeactivate, "Floating player remains visible outside the app")
@@ -219,6 +230,30 @@ struct RoomStateVerification {
         let wrongVersion = NativeLyricsResult(trackName: "F1", artistName: "Hans Zimmer", duration: 634, instrumental: true, plainLyrics: nil, syncedLyrics: nil)
         check(NativeLyricsChoice.best([unrelated, wrongVersion, exact], title: "F1", artist: "Hans Zimmer", duration: 193.65)?.instrumental == true, "Lyrics match track identity and duration instead of the first search result")
         check(NativeLyricsChoice.best([unrelated, wrongVersion], title: "F1", artist: "Hans Zimmer", duration: 193.65) == nil, "Lyrics reject wrong artists and different versions")
+        let localSession = RoomSession()
+        localSession.apply(try RoomFixtures.snapshot(playing: true))
+        localSession.setPlayOnThisDevice(false)
+        check(!localSession.playOnThisDevice, "Device output toggle mutes playback on this device")
+        localSession.setPlayOnThisDevice(true)
+        check(localSession.playOnThisDevice, "Device output toggle re-enables playback on this device")
+        localSession.setLocalMode(true)
+        check(localSession.isLocalMode && localSession.canControl && localSession.participants.isEmpty && localSession.queue.count == 3,
+              "Turning the room off preserves the queue for standalone local playback")
+        localSession.pause()
+        check(!localSession.isPlaying, "Local mode pauses independently of the server")
+        localSession.play()
+        check(localSession.isPlaying, "Local mode plays independently of the server")
+        localSession.next()
+        check(localSession.currentTrack?.id == "two" && localSession.queue.first(where: { $0.id == "one" })?.playedAt != nil,
+              "Local mode next track advances queue and stamps playedAt history")
+        localSession.toggleShuffle()
+        check(localSession.shuffle, "Local mode toggles shuffle")
+        localSession.toggleShuffle()
+        check(!localSession.shuffle && localSession.upcoming.map(\.id) == ["three"], "Local mode un-shuffle restores original order")
+        localSession.cycleRepeat()
+        check(localSession.repeatMode == "all", "Local mode cycles repeat mode")
+        localSession.toggleAutoplay()
+        check(!localSession.autoplayEnabled, "Local mode toggles autoplay")
         print("\(checks) room and notch checks passed")
     }
 }

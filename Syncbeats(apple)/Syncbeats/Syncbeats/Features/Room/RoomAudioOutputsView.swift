@@ -34,7 +34,8 @@ struct RoomAudioOutputsView: View {
     @ViewBuilder private var routingControls: some View {
         #if os(iOS)
         HStack(spacing: 6) {
-            if #available(iOS 26.2, *), !externalOutputs.isEmpty {
+            if #available(iOS 26.2, *), room.audio.dualRouteEnabled ||
+                (!externalOutputs.isEmpty && MobileAudioOutputs.canTryDualRoute()) {
                 Toggle("Play on this device too", isOn: Binding(
                     get: { room.audio.dualRouteEnabled },
                     set: { room.audio.selectDualRoute($0) }

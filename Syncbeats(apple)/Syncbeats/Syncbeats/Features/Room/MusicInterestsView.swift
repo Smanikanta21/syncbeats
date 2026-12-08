@@ -1,44 +1,5 @@
 import SwiftUI
 
-/// Reads the shared account profile before mounting the listening dashboard.
-struct NativeMusicOnboardingGate<Content: View>: View {
-    @Bindable var room: RoomSession
-    let palette: NativePalette
-    @ViewBuilder var content: () -> Content
-    var entryError: String? = nil
-    var allowsAccountNavigation = false
-    @State private var bypassed = false
-    private var needsSetup: Bool { room.musicFeed?.profile.onboardingStatus == "NEW" && !bypassed }
-    private var checking: Bool { room.musicFeed == nil && !bypassed }
-
-    var body: some View {
-        Group {
-            if (checking || needsSetup) && !allowsAccountNavigation {
-                VStack(spacing: 20) {
-                    Text("SyncBeats").font(.system(size: 28, weight: .medium, design: .serif))
-                    if let error = room.musicInterestsError ?? entryError, checking {
-                        Text(error).font(.system(size: 13)).foregroundStyle(palette.secondary).multilineTextAlignment(.center)
-                        HStack(spacing: 12) {
-                            Button("Try again") { Task { await room.loadMusicInterests() } }
-                            Button("Continue to dashboard") { bypassed = true }
-                        }.font(.system(size: 12))
-                    } else {
-                        NativeLoader(title: needsSetup ? "Make room for your music" : "Loading your music interests", palette: palette)
-                    }
-                }.padding(32).frame(maxWidth: .infinity, maxHeight: .infinity).background(palette.background)
-            } else { content() }
-        }
-        .foregroundStyle(palette.text).buttonStyle(NativeButtonStyle(palette: palette))
-        .task(id: room.roomID) {
-            guard let roomID = room.roomID, !roomID.isEmpty, room.musicFeed == nil else { return }
-            await room.loadMusicInterests()
-        }
-        .sheet(isPresented: Binding(get: { needsSetup && room.musicCatalog != nil && !allowsAccountNavigation }, set: { _ in })) {
-            MusicInterestsModal(room: room, palette: palette).interactiveDismissDisabled()
-        }
-    }
-}
-
 /// The feed stays in the home layout; editing uses the same modal as onboarding.
 struct MusicInterestsView: View {
     @Bindable var room: RoomSession
@@ -53,25 +14,36 @@ struct MusicInterestsView: View {
                     .foregroundStyle(palette.secondary)
             }
             if let feed = room.musicFeed {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Find your next listen").font(.system(size: 24, weight: .medium, design: .serif))
-                        Text("Suggestions shaped by your music interests").font(.system(size: 12)).foregroundStyle(palette.secondary)
+                HStack(spacing: 12) {
+                    Text("Artist discovery")
+                        .font(.title2.weight(.medium))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    Button {
+                        room.musicInterestsError = nil
+                        editing = true
+                    } label: {
+                        Text(feed.profile.onboardingStatus == "NEW" ? "Set interests" : "Edit interests")
+                            .font(.subheadline)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    Spacer()
-                    Button("Edit interests") { room.musicInterestsError = nil; editing = true }.font(.system(size: 12)).disabled(room.musicCatalog == nil)
+                    .disabled(room.musicCatalog == nil)
                 }
                 ForEach(feed.sections) { section in
                     VStack(alignment: .leading, spacing: 12) {
                         Text(section.title).font(.system(size: 16, weight: .medium))
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
-                            ForEach(section.picks) { pick in artistCard(pick) }
+                        ScrollView(.horizontal) {
+                            LazyHStack(alignment: .top, spacing: 18) {
+                                ForEach(section.picks) { pick in artistCard(pick).frame(width: 148) }
+                            }.padding(.bottom, 8)
                         }
                     }
                 }
             } else if room.isLoadingMusicInterests {
                 NativeLoader(title: "Finding your music", palette: palette).frame(maxWidth: .infinity, minHeight: 160)
-            } else { Text("Search above for music, or try your suggestions again").font(.system(size: 13)).foregroundStyle(palette.secondary) }
+            }
         }
         .buttonStyle(NativeButtonStyle(palette: palette)).foregroundStyle(palette.text)
         .sheet(isPresented: $editing) {
@@ -86,13 +58,12 @@ struct MusicInterestsView: View {
                 if !pick.id.hasPrefix("custom:") { Task { await room.recordMusicOpen(pick.id) } }
                 onSearch(pick.query)
             } label: {
-                HStack(spacing: 12) {
-                    DiscoveryArtwork(source: .artist(pick.name), palette: palette, radius: 8).frame(width: 56, height: 56)
+                VStack(alignment: .leading, spacing: 10) {
+                    DiscoveryArtwork(source: .artist(pick.name), palette: palette, radius: 8).frame(width: 148, height: 148)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(pick.name).font(.system(size: 14, weight: .medium)).lineLimit(2)
                         Text(pick.reason).font(.system(size: 12)).foregroundStyle(palette.secondary).lineLimit(2)
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: "arrow.up.right").font(.system(size: 12)).foregroundStyle(palette.quiet)
                 }
             }.accessibilityLabel("Find music by \(pick.name). \(pick.reason)")
             if !pick.id.hasPrefix("custom:") {
@@ -103,8 +74,7 @@ struct MusicInterestsView: View {
                         .accessibilityLabel("Less like \(pick.name)")
                 }.font(.system(size: 11)).foregroundStyle(palette.secondary).disabled(room.isSavingMusicInterests)
             }
-        }.padding(16).background(palette.panel, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.line))
+        }
     }
 }
 
@@ -116,6 +86,8 @@ struct MusicInterestsModal: View {
     @State private var draft: MusicTaste
     @State private var stage = 0
     @State private var filter = ""
+    @State private var foundArtists: [String] = []
+    @State private var artistLookupFailed = false
     @State private var otherArtist = ""
     @State private var addingArtist = false
     @State private var inputError: String?
@@ -174,6 +146,20 @@ struct MusicInterestsModal: View {
                 }.font(.system(size: 12))
             }.padding(24)
         }
+        .task(id: filter) {
+            foundArtists = []
+            artistLookupFailed = false
+            let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard query.count >= 2 else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+                let names = try await WorldwideSongs.shared.findArtists(query)
+                guard !Task.isCancelled else { return }
+                foundArtists = names.filter { name in
+                    room.musicCatalog?.artists.contains { $0.name.caseInsensitiveCompare(name) == .orderedSame } != true
+                }
+            } catch { if !Task.isCancelled { artistLookupFailed = true } }
+        }
         .disabled(room.isSavingMusicInterests).buttonStyle(NativeButtonStyle(palette: palette))
         .foregroundStyle(palette.text).background(palette.background).tint(palette.gold)
         #if os(macOS)
@@ -213,7 +199,15 @@ struct MusicInterestsModal: View {
                         choice(artist.name, selected: draft.favoriteArtistIds.contains(artist.id)) { toggle(&draft.favoriteArtistIds, artist.id) }
                     }
                 }
-                if artists.isEmpty { Text("Not listed? Add this artist by name").font(.system(size: 12)).foregroundStyle(palette.secondary) }
+                if !foundArtists.isEmpty {
+                    Text("Artists on Deezer").font(.headline)
+                    choices(foundArtists, selected: draft.customArtists) { name in
+                        if draft.customArtists.contains(name) { draft.customArtists.removeAll { $0 == name } }
+                        else { otherArtist = name; addArtist() }
+                    }
+                }
+                if artistLookupFailed { Text("Artist search is unavailable. You can still add a name.").font(.caption) }
+                if artists.isEmpty && foundArtists.isEmpty { Text("Not listed? Add this artist by name").font(.system(size: 12)).foregroundStyle(palette.secondary) }
             } else {
                 sectionTitle("What sounds like you?", detail: "Genres are optional, and you can change them later")
                 choices(catalog.genres, selected: draft.genres) { toggle(&draft.genres, $0) }

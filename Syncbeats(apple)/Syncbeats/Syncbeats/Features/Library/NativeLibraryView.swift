@@ -3,107 +3,109 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Native collection navigation, following the approved studio/gallery direction.
-/// Design process: unslop by Damir Sokolovsky (@heydamir), CC BY 4.0.
-struct NativeCollectionWorkspace: View {
+/// Music discovery and the user's collection share a responsive navigation shell.
+struct NativeCollectionWorkspace<Home: View>: View {
     @Binding var section: NativeLibrarySection
     @Bindable var library: NativeLibraryStore
     @Bindable var room: RoomSession
     let palette: NativePalette
-    let onOpenPlayer: () -> Void
-    let onSave: (RoomSearchResult) -> Void
+    @ViewBuilder var home: () -> Home
+    @State private var lastLibrarySection = NativeLibrarySection.songs
 
     var body: some View {
         GeometryReader { geometry in
-            let wide = geometry.size.width >= 720 && geometry.size.height >= 320
+            let showsSidebar = geometry.size.width >= 900 && geometry.size.height >= 320
             HStack(spacing: 0) {
-                if wide {
-                    VStack(spacing: 8) {
-                        navigation(.home)
-                        Rectangle().fill(palette.line).frame(width: 24, height: 1).padding(.vertical, 8)
-                        ForEach(NativeLibrarySection.allCases.filter { $0 != .home }) { navigation($0) }
-                        Spacer(minLength: 16)
-                    }.padding(.top, 16).padding(.horizontal, 10).frame(width: 64)
-                        .background(palette.panel)
-                        .overlay(alignment: .trailing) { Rectangle().fill(palette.line).frame(width: 1) }
-                        .accessibilityIdentifier("library-icon-rail")
-                }
+                if showsSidebar { sidebar }
                 VStack(spacing: 0) {
-                    if !wide {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) { ForEach(NativeLibrarySection.allCases) { navigation($0, compact: true) } }
-                                .padding(.horizontal, 16).padding(.vertical, 8)
-                        }.accessibilityIdentifier("library-compact-navigation")
-                        Rectangle().fill(palette.line).frame(height: 1)
-                    }
-                    if library.requiresServerUpdate {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "info.circle").foregroundStyle(palette.gold)
-                            Text("This server needs an update for live Library sync. Showing local imports and saved collections as they load.")
-                                .font(.system(size: 12)).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(palette.panel)
-                            .accessibilityIdentifier("library-server-update-notice")
-                    }
-                    ZStack {
+                    if !showsSidebar { compactNavigation }
+                    if library.requiresServerUpdate && section != .home { updateNotice }
+                    Group {
                         if section == .home {
-                            VStack(spacing: 0) {
-                                HStack {
-                                    Spacer()
-                                    Button { Task { await library.invalidate(); await room.loadDiscovery(.all, refresh: true) } } label: {
-                                        Label("Refresh", systemImage: "arrow.clockwise").font(.system(size: 12, weight: .medium))
-                                    }.keyboardShortcut("r", modifiers: .command).disabled(library.managementBusy || room.isLoadingDiscovery)
-                                        .help("Refresh Home and Library · ⌘R")
-                                }.padding(.horizontal, 24).padding(.top, 8)
-                                RoomHomeView(room: room, palette: palette, onOpenPlayer: onOpenPlayer, onSaveSong: onSave,
-                                             savedSongIDs: library.savedYoutubeIDs)
-                            }
+                            home()
                         } else {
-                            NativeLibraryPage(section: $section, library: library, room: room, palette: palette)
+                            NativeLibraryPage(section: $section, library: library, room: room, palette: palette,
+                                              showsSectionPicker: !showsSidebar)
                         }
-                    }.nativePageTransition(value: section)
-                        .clipped()
+                    }
+                    .nativePageTransition(value: section)
+                    .clipped()
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .onChange(of: section, initial: true) { _, selection in
+            if selection != .home { lastLibrarySection = selection }
+        }
         .environment(\.artworkRefreshID, library.artworkRefreshID)
     }
-    private func navigation(_ target: NativeLibrarySection, compact: Bool = false) -> some View {
-        NativeCollectionNavigationButton(target: target, selected: section == target,
-                                         compact: compact, palette: palette) { section = target }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            destination("Home", symbol: "house", isSelected: section == .home, identifier: "library-nav-home") {
+                section = .home
+            }
+            destination("Library", symbol: "music.note.list", isSelected: false, identifier: "open-library") {
+                section = lastLibrarySection
+            }
+            ForEach(NativeLibrarySection.allCases.filter { $0 != .home }) { target in
+                destination(target.rawValue, symbol: target.symbol, isSelected: section == target,
+                            identifier: "library-nav-" + target.rawValue.lowercased()) {
+                    section = target
+                }
+                .padding(.leading, 12)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(width: 156)
+        .background(palette.panel)
+        .overlay(alignment: .trailing) { Rectangle().fill(palette.line).frame(width: 1) }
+        .accessibilityIdentifier("library-sidebar")
     }
 
-}
+    private var compactNavigation: some View {
+        HStack(spacing: 6) {
+            destination("Home", symbol: "house", isSelected: section == .home, identifier: "library-nav-home") {
+                section = .home
+            }
+            destination("Library", symbol: "music.note.list", isSelected: section != .home, identifier: "open-library") {
+                section = lastLibrarySection
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
+        .background(palette.panel)
+        .overlay(alignment: .bottom) { Rectangle().fill(palette.line).frame(height: 1) }
+        .accessibilityIdentifier("library-compact-navigation")
+    }
 
-/// Quiet navigation lets the album artwork carry the room's visual identity.
-private struct NativeCollectionNavigationButton: View {
-    let target: NativeLibrarySection
-    let selected: Bool
-    let compact: Bool
-    let palette: NativePalette
-    let select: () -> Void
-    @State private var hovering = false
+    private func destination(_ title: String, symbol: String, isSelected: Bool, identifier: String,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(.horizontal, 10)
+                .foregroundStyle(isSelected ? palette.gold : palette.secondary)
+                .background(isSelected ? palette.raised : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(NativeButtonStyle(palette: palette))
+        .accessibilityIdentifier(identifier)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
 
-    var body: some View {
-        Button(action: select) {
-            HStack(spacing: 8) {
-                Image(systemName: target.symbol).font(.system(size: 16, weight: .medium)).frame(width: 20)
-                if compact { Text(target.rawValue).font(.system(size: 12, weight: selected ? .semibold : .medium)) }
-            }.frame(width: compact ? nil : 44, height: 44)
-                .padding(.horizontal, compact ? 12 : 0)
-                .foregroundStyle(selected ? palette.gold : palette.secondary)
-                .background(selected || hovering ? palette.raised : .clear, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(alignment: compact ? .bottom : .leading) {
-                    if selected {
-                        Capsule().fill(palette.gold).frame(width: compact ? 16 : 2, height: compact ? 2 : 16)
-                            .offset(x: compact ? 0 : -8, y: compact ? 4 : 0)
-                    }
-                }
-        }.buttonStyle(.plain).onHover { hovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovering)
-            .help(target.rawValue).accessibilityLabel(target.rawValue)
-            .accessibilityIdentifier("library-nav-" + target.rawValue.lowercased())
-            .accessibilityAddTraits(selected ? .isSelected : [])
+    private var updateNotice: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle").foregroundStyle(palette.gold)
+            Text("This server needs an update for live Library sync. Showing local imports and saved collections as they load.")
+                .font(.caption).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.panel)
+        .accessibilityIdentifier("library-server-update-notice")
     }
 }
 
@@ -112,14 +114,18 @@ struct NativeLibraryPage: View {
     @Bindable var library: NativeLibraryStore
     @Bindable var room: RoomSession
     let palette: NativePalette
+    var showsSectionPicker = false
     @State private var query = ""
     @State private var selectedSongID: String?
     @AppStorage("native-library-song-layout") private var songLayout = "list"
     @AppStorage("native-library-collection-layout") private var collectionLayout = "gallery"
+    @AppStorage("native-library-song-sort") private var songSortRaw = NativeLibrarySongSort.titleAscending.rawValue
     @State private var detailID: String?
+    @State private var startingCollection = false
     @State private var importing = false
     @State private var management: NativePlaylistSheet?
     @FocusState private var searchFocused: Bool
+    private var songSort: NativeLibrarySongSort { NativeLibrarySongSort(rawValue: songSortRaw) ?? .titleAscending }
 
     var body: some View {
         GeometryReader { geometry in
@@ -161,24 +167,45 @@ struct NativeLibraryPage: View {
                             .help("Back to \(section.rawValue) · ⌘[")
                             .accessibilityIdentifier("library-back")
                     }
-                    Text(section.rawValue)
-                        .font(.system(size: 18, weight: .semibold)).lineLimit(1)
+                    if showsSectionPicker && detailID == nil {
+                        Picker("Collection", selection: $section) {
+                            ForEach(NativeLibrarySection.allCases.filter { $0 != .home }) { target in
+                                Text(target.rawValue).tag(target)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .accessibilityIdentifier("library-section")
+                    } else {
+                        Text(section.rawValue).font(.title2.weight(.semibold)).lineLimit(1)
+                            .accessibilityAddTraits(.isHeader)
+                    }
                     Spacer(minLength: 8)
+                    if section == .songs && detailID == nil {
+                        sortMenu
+                    }
                     if supportsGallery {
-                        Picker("View", selection: layoutBinding) {
-                            Label("List", systemImage: "list.bullet").tag("list")
-                            Label("Gallery", systemImage: "square.grid.2x2").tag("gallery")
-                        }.pickerStyle(.segmented).frame(width: narrow ? 136 : 176)
+                        HStack(spacing: 0) {
+                            layoutButton(.list, symbol: "list.bullet")
+                            layoutButton(.gallery, symbol: "square.grid.2x2")
+                        }.background(palette.panel, in: Capsule())
                             .accessibilityIdentifier("library-layout")
                     }
                 }.padding(.horizontal, inset).padding(.bottom, 16)
+                if section == .songs && detailID == nil {
+                    HStack(spacing: 10) {
+                        collectionPlaybackButton(shuffle: false)
+                        collectionPlaybackButton(shuffle: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, inset)
+                    .padding(.bottom, 12)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(section.rawValue).font(.system(size: 28, weight: .medium, design: .serif))
-                                Text(library.loading ? "Updating…" : summary).font(.system(size: 12)).foregroundStyle(palette.secondary)
-                            }
+                            Text(library.loading ? "Updating…" : summary)
+                                .font(.subheadline).foregroundStyle(palette.secondary)
                             Spacer(minLength: 0)
 
                             Button { importing = true } label: {
@@ -221,7 +248,7 @@ struct NativeLibraryPage: View {
                             songList(filtered(library.detailSongs ?? detail.songs))
                         } else {
                             switch section {
-                            case .songs: songList(filtered(library.songs).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending })
+                            case .songs: songList(NativeLibraryCollection.sorted(filtered(library.songs), by: songSort))
                             case .playlists: playlistGrid
                             case .albums: groupGrid(library.albums, artists: false)
                             case .artists: groupGrid(library.artists, artists: true)
@@ -253,6 +280,10 @@ struct NativeLibraryPage: View {
                 if !query.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
                 guard !Task.isCancelled else { return }
                 await library.open(section, query: query)
+            }
+            .task(id: section.rawValue + "|" + songSortRaw) {
+                guard section == .songs, songSort != .titleAscending else { return }
+                await library.ensureAllSongsLoaded()
             }
             #if os(iOS)
             .simultaneousGesture(DragGesture(minimumDistance: 20, coordinateSpace: .local).onEnded { value in
@@ -288,6 +319,97 @@ struct NativeLibraryPage: View {
     private var layoutBinding: Binding<String> {
         Binding(get: { layout.rawValue }, set: { if displaysSongs { songLayout = $0 } else { collectionLayout = $0 } })
     }
+    private func layoutButton(_ choice: NativeLibraryLayout, symbol: String) -> some View {
+        let title = choice == .list ? "List view" : "Gallery view"
+        return Button { layoutBinding.wrappedValue = choice.rawValue } label: {
+            Image(systemName: symbol).frame(width: 44, height: 44)
+                .foregroundStyle(layout == choice ? palette.gold : palette.secondary)
+                .background(layout == choice ? palette.raised : .clear, in: Capsule())
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+            .accessibilityAddTraits(layout == choice ? .isSelected : [])
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            ForEach(NativeLibrarySongSort.allCases) { option in
+                Button { songSortRaw = option.rawValue } label: {
+                    if songSort == option { Label(option.title, systemImage: "checkmark") }
+                    else { Text(option.title) }
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .frame(width: 44, height: 44)
+                .foregroundStyle(songSort == .titleAscending ? palette.secondary : palette.gold)
+                .background(palette.panel, in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Sort songs · \(songSort.title)")
+        .accessibilityLabel("Sort songs, \(songSort.title)")
+        .accessibilityIdentifier("library-sort")
+    }
+
+    private func collectionPlaybackButton(shuffle: Bool) -> some View {
+        Button {
+            guard !startingCollection else { return }
+            startingCollection = true
+            let search = query
+            let activeSort = songSort
+            Task {
+                let target: (NativeLibrarySong, [NativeLibrarySong])?
+                do {
+                    var songs = try await library.collectionForPlayback(query: search, sort: activeSort)
+                    if shuffle { songs.shuffle() }
+                    guard section == .songs, search == query,
+                          let selection = try await firstPlayable(in: songs) else {
+                        startingCollection = false
+                        return
+                    }
+                    target = selection
+                } catch {
+                    startingCollection = false
+                    if !(error is CancellationError) { library.error = error.localizedDescription }
+                    return
+                }
+                startingCollection = false
+                if let (starter, ordered) = target {
+                    await room.playLibrary(starter, in: ordered, syncShuffleMode: shuffle,
+                                           resolve: { try await library.resolveForPlayback($0) })
+                }
+            }
+        } label: {
+            Label(shuffle ? "Shuffle" : "Play", systemImage: shuffle ? "shuffle" : "play.fill")
+                .font(.subheadline.weight(.semibold)).padding(.horizontal, 17).frame(minHeight: 44)
+                .foregroundStyle(shuffle ? palette.text : palette.buttonText)
+                .background(shuffle ? palette.raised : palette.gold, in: Capsule())
+        }.buttonStyle(.plain)
+            .disabled(!room.canControl || library.loading || library.songs.isEmpty || startingCollection || room.preparingLibraryPlayback)
+    }
+
+    private func firstPlayable(in songs: [NativeLibrarySong]) async throws -> (NativeLibrarySong, [NativeLibrarySong])? {
+        var lastError: Error?
+        for index in songs.indices {
+            guard !Task.isCancelled else { throw CancellationError() }
+            let candidate = songs[index]
+            if candidate.result != nil {
+                return (candidate, [candidate] + songs.indices.filter { $0 != index }.map { songs[$0] })
+            }
+            do {
+                let resolved = try await library.resolveForPlayback(candidate)
+                if resolved.result != nil {
+                    return (resolved, [resolved] + songs.indices.filter { $0 != index }.map { songs[$0] })
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+        if let lastError { throw lastError }
+        return nil
+    }
+
     private func goBack() {
         detailID = nil
         selectedSongID = nil
@@ -297,7 +419,7 @@ struct NativeLibraryPage: View {
         if layout == .gallery {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 18)], alignment: .leading, spacing: 18, content: content)
         } else {
-            LazyVStack(spacing: 10, content: content)
+            LazyVStack(spacing: displaysSongs ? 1 : 10, content: content)
         }
     }
     private var summary: String {
@@ -354,7 +476,7 @@ struct NativeLibraryPage: View {
     }
     private var playbackSongs: [NativeLibrarySong] {
         let values = filtered(library.detailSongs ?? selectedDetail?.songs ?? library.songs)
-        return detailID == nil && section == .songs ? values.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending } : values
+        return detailID == nil && section == .songs ? NativeLibraryCollection.sorted(values, by: songSort) : values
     }
     @ViewBuilder private func songList(_ songs: [NativeLibrarySong]) -> some View {
         if songs.isEmpty { empty(query.isEmpty ? "No songs saved yet" : "No matching songs", detail: query.isEmpty ? "Save a song from Home, or import songs and playlists from Apple Music." : "Try another title, artist or album.") }

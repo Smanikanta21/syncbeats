@@ -1,44 +1,55 @@
 import SwiftUI
+import Charts
 
-struct RoomDeviceTelemetryView: View {
-    let participant: RoomParticipant
+struct RoomPlaybackGraph: View {
     let room: RoomSession
     let palette: NativePalette
+    @State private var samples: [Sample] = []
+    @State private var members: Set<String> = []
+
+    private struct Sample: Identifiable {
+        let date: Date
+        let spread: Double
+        var id: Date { date }
+    }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { _ in
-            let data = room.deviceTelemetry(for: participant.id)
-            VStack(alignment: .leading, spacing: 7) {
-                Text(data.path ?? "Network measurements unavailable")
-                    .font(.caption2).foregroundStyle(palette.secondary)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), alignment: .leading)], alignment: .leading, spacing: 8) {
-                    metric(data.legacyNetwork == nil ? "Latency (est.)" : "Latency (reported)", value: milliseconds(data.latency))
-                    metric("RTT", value: milliseconds(data.network?.rttMS))
-                    metric("Jitter", value: milliseconds(data.jitter))
-                    metric("Sync (est.)", value: alignment(data.playbackError))
+        VStack(alignment: .leading, spacing: 6) {
+            if let latest = samples.last, room.isPlaying, members.isSubset(of: Set(room.participants.map(\.id))) {
+                HStack {
+                    Text("Playback alignment").font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text("\(latest.spread.formatted(.number.precision(.fractionLength(0)))) ms")
+                        .font(.caption.monospacedDigit())
                 }
+                Chart(samples) { sample in
+                    LineMark(x: .value("Time", sample.date), y: .value("Spread (ms)", sample.spread))
+                    PointMark(x: .value("Time", sample.date), y: .value("Spread (ms)", sample.spread)).symbolSize(6)
+                }
+                .chartXScale(domain: latest.date.addingTimeInterval(-60)...latest.date)
+                .chartYScale(domain: 0...max(25, samples.map(\.spread).max() ?? 25))
+                .chartXAxis(.hidden).foregroundStyle(palette.gold).frame(height: 64)
+                Text("Estimated gap between devices · last minute").font(.caption2).foregroundStyle(palette.secondary)
             }
         }
-    }
-
-    private func metric(_ label: String, value: String?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.caption2).foregroundStyle(palette.secondary)
-            Text(value ?? "—").font(.caption).monospacedDigit().foregroundStyle(palette.text)
+        .task(id: room.isPlaying && !room.pendingPlay && room.canControl && room.participants.count >= 2) {
+            samples.removeAll()
+            guard room.isPlaying, !room.pendingPlay, room.canControl, room.participants.count >= 2 else { return }
+            while !Task.isCancelled {
+                let readings = room.participants.compactMap { participant -> (String, Double)? in
+                    guard participant.isBlocked != true else { return nil }
+                    return room.deviceTelemetry(for: participant.id).playbackError.map { (participant.id, $0) }
+                }
+                let ids = Set(readings.map { $0.0 })
+                if members != ids { samples.removeAll(); members = ids }
+                let errors = readings.map { $0.1 }
+                if ids.count >= 2, let high = errors.max(), let low = errors.min() {
+                    let now = Date()
+                    samples.removeAll { now.timeIntervalSince($0.date) > 60 }
+                    samples.append(Sample(date: now, spread: high - low))
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(label))
-        .accessibilityValue(Text(value ?? "Unavailable"))
-    }
-
-    private func milliseconds(_ value: Double?) -> String? {
-        value.map { "\($0.formatted(.number.precision(.fractionLength(1)))) ms" }
-    }
-
-    private func alignment(_ value: Double?) -> String? {
-        guard let value else { return nil }
-        if abs(value) < 1 { return "Within 1 ms" }
-        let amount = abs(value).formatted(.number.precision(.fractionLength(0)))
-        return value > 0 ? "\(amount) ms ahead" : "\(amount) ms behind"
     }
 }

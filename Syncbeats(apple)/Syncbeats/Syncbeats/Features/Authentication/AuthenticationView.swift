@@ -13,63 +13,20 @@ struct AuthenticationView: View {
     var body: some View {
         GeometryReader { geometry in
             let layout = EntryLayout(size: geometry.size)
-            let contentWidth = layout.contentWidth
             ScrollView {
-                Group {
-                    if contentWidth >= 660 {
-                        HStack(spacing: 0) {
-                            story(compact: false, layout: layout)
-                                .frame(width: contentWidth * layout.storyFraction)
-                                .frame(maxHeight: .infinity)
-                                .background(palette.panel)
-                            form(layout: layout).frame(maxWidth: layout.formWidth)
-                                .frame(width: contentWidth * (1 - layout.storyFraction))
-                        }
-                        .frame(minHeight: layout.minimumPanelHeight)
-                    } else {
-                        VStack(spacing: 0) {
-                            story(compact: true, layout: layout)
-                            form(layout: layout).frame(maxWidth: 440).frame(maxWidth: .infinity)
-                        }
-                    }
-                }
-                .frame(width: contentWidth)
-                .background(palette.background)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(palette.line))
-                .shadow(color: .black.opacity(palette.light ? 0.05 : 0), radius: 16, y: 8)
-                .padding(.vertical, layout.scaled(28, 44))
-                .frame(minHeight: geometry.size.height, alignment: .center)
-                .frame(maxWidth: .infinity)
+                form(layout: layout)
+                    .frame(width: min(layout.contentWidth, 460))
+                    .background(palette.panel, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(palette.line) }
+                    .padding(.vertical, 24)
+                    .frame(minHeight: geometry.size.height, alignment: .center)
+                    .frame(maxWidth: .infinity)
             }
         }
         .onChange(of: model.accountMode) { _, mode in
             password = ""; otp = ""; revealPassword = false
             focused = mode == .signup ? .name : .email
         }
-    }
-
-    private func story(compact: Bool, layout: EntryLayout) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 14 : layout.scaled(24, 32)) {
-            if !compact { BrandMark(palette: palette).frame(width: layout.scaled(49, 65), height: layout.scaled(49, 65)) }
-            Text(compact ? "Your music. Your people. One room." : "Your music.\nYour people.\nOne room.")
-                .font(.system(size: compact ? 28 : layout.scaled(38, 58), weight: .regular, design: .serif)).tracking(-0.8)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("A shared queue, familiar songs, and a space to listen together. Your next session starts here.")
-                .font(.system(size: layout.scaled(13, 16))).lineSpacing(5).foregroundStyle(palette.secondary)
-                .frame(maxWidth: compact ? .infinity : layout.scaled(330, 470), alignment: .leading)
-            HStack(spacing: 8) {
-                IntroPill(text: "Apple Music library", palette: palette, fontSize: layout.scaled(12, 13))
-                IntroPill(text: "Nearby + cloud", palette: palette, fontSize: layout.scaled(12, 13))
-            }
-            if !compact {
-                Rectangle().fill(palette.line).frame(height: 1).padding(.top, 22)
-                Text("Separate devices. Shared music.").font(.system(size: layout.scaled(10, 12))).foregroundStyle(palette.quiet)
-            }
-        }
-        .padding(compact ? 28 : layout.scaled(44, 68))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.panel)
     }
 
     private var title: String {
@@ -80,17 +37,16 @@ struct AuthenticationView: View {
         case .reset: "Choose a new password"
         }
     }
-    private var subtitle: String {
+    private var recoveryDetail: String? {
         switch model.accountMode {
-        case .login: "Sign in to open your listening room"
-        case .signup: "Create an account to open your room"
+        case .login, .signup: nil
         case .forgot: "Enter the email address you use with SyncBeats"
         case .reset: "Use the six-digit code from your email"
         }
     }
     private var submitTitle: String {
         switch model.accountMode {
-        case .login: "Log in"
+        case .login: "Sign in"
         case .signup: "Create account"
         case .forgot: "Send reset code"
         case .reset: "Update password"
@@ -99,22 +55,25 @@ struct AuthenticationView: View {
 
     private func form(layout: EntryLayout) -> some View {
         VStack(alignment: .leading, spacing: layout.scaled(12, 17)) {
-            if model.accountMode == .login || model.accountMode == .signup { tabs(layout: layout) }
             Text(title).font(.system(size: layout.scaled(27, 33), weight: .medium)).tracking(-0.6).accessibilityAddTraits(.isHeader)
-            Text(subtitle).font(.system(size: layout.scaled(12, 14))).lineSpacing(4).foregroundStyle(palette.secondary)
+            if let recoveryDetail {
+                Text(recoveryDetail).font(.subheadline).foregroundStyle(palette.secondary)
+            }
             if model.accountMode == .login || model.accountMode == .signup {
                 Button { Task { await model.signInWithGoogle() } } label: {
                     HStack(spacing: 8) {
                         Image("GoogleLogo").resizable().scaledToFit()
                             .frame(width: layout.scaled(15, 18), height: layout.scaled(15, 18)).accessibilityHidden(true)
                         Text(model.googleSignInStatus ?? "Continue with Google").font(.system(size: layout.scaled(12, 14)))
-                    }.frame(maxWidth: .infinity, minHeight: layout.scaled(38, 46))
+                    }.frame(maxWidth: .infinity, minHeight: layout.scaled(44, 48))
                         .background(palette.raised, in: RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.line))
                 }.buttonStyle(NativeButtonStyle(palette: palette)).padding(.top, 4)
                 HStack(spacing: 12) {
                     Rectangle().fill(palette.line).frame(height: 1)
-                    Text("or use your email").font(.system(size: layout.scaled(12, 13))).foregroundStyle(palette.quiet)
+                    Text("or use your email")
+                        .font(.footnote).foregroundStyle(palette.quiet)
+                        .fixedSize(horizontal: true, vertical: false)
                     Rectangle().fill(palette.line).frame(height: 1)
                 }
             }
@@ -165,36 +124,33 @@ struct AuthenticationView: View {
             }
             InlineStatus(model: model, palette: palette, fontSize: layout.scaled(12, 13))
             GoldButton(title: submitTitle, palette: palette, working: model.isWorking,
-                       fontSize: layout.scaled(12, 14), minimumHeight: layout.scaled(39, 48), action: submit)
+                       fontSize: layout.scaled(12, 14), minimumHeight: layout.scaled(44, 48), action: submit)
                 .frame(maxWidth: .infinity).keyboardShortcut(.defaultAction)
-            HStack(spacing: 4) {
-                Text(model.accountMode == .login ? "New to SyncBeats?" : "Already have an account?")
-                    .foregroundStyle(palette.quiet)
-                Button(model.accountMode == .login ? "Create an account" : "Log in") {
-                    model.enterAccount(model.accountMode == .login ? .signup : .login)
-                }.buttonStyle(NativeButtonStyle(palette: palette)).foregroundStyle(palette.gold)
-            }.font(.system(size: layout.scaled(10, 12))).frame(maxWidth: .infinity)
-            Button("← Back to introduction") { model.showIntroduction() }
+            Group {
+                switch model.accountMode {
+                case .login, .signup:
+                    let signingIn = model.accountMode == .login
+                    HStack(spacing: 4) {
+                        Text(signingIn ? "New to SyncBeats?" : "Already have an account?")
+                            .foregroundStyle(palette.quiet)
+                        Button(signingIn ? "Create an account" : "Sign in") {
+                            model.enterAccount(signingIn ? .signup : .login)
+                        }
+                    }
+                case .forgot, .reset:
+                    Button("Back to sign in") { model.enterAccount(.login) }
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(palette.gold)
+            .buttonStyle(NativeButtonStyle(palette: palette))
+            .frame(maxWidth: .infinity)
+            Button("Back to welcome", systemImage: "chevron.left") { model.showIntroduction() }
                 .buttonStyle(NativeButtonStyle(palette: palette)).font(.system(size: layout.scaled(10, 12))).foregroundStyle(palette.quiet).padding(.top, 7)
         }
-        .padding(layout.scaled(28, 32))
+        .padding(layout.scaled(20, 32))
         .disabled(model.isWorking)
         .nativePageTransition(value: model.accountMode)
-    }
-
-    private func tabs(layout: EntryLayout) -> some View {
-        HStack(spacing: 4) {
-            ForEach([AccountMode.login, .signup], id: \.self) { mode in
-                Button { model.enterAccount(mode) } label: {
-                    Text(mode == .login ? "Log in" : "Create account").font(.system(size: layout.scaled(12, 13)))
-                        .foregroundStyle(model.accountMode == mode ? palette.gold : palette.secondary)
-                        .frame(maxWidth: .infinity, minHeight: layout.scaled(32, 40))
-                        .background(model.accountMode == mode ? palette.raised : .clear, in: RoundedRectangle(cornerRadius: 4))
-                }.buttonStyle(NativeButtonStyle(palette: palette))
-                    .accessibilityAddTraits(model.accountMode == mode ? .isSelected : [])
-            }
-        }.padding(4).background(palette.raised, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.line)).padding(.bottom, 8)
     }
 
     private func input<Content: View>(label: String, layout: EntryLayout, @ViewBuilder content: () -> Content) -> some View {

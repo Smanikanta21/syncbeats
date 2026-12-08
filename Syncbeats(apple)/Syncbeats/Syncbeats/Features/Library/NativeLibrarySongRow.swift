@@ -27,14 +27,18 @@ struct NativeLibrarySongRow<Controls: View>: View {
                 }.padding(12)
             } else {
                 HStack(spacing: 14) {
-                    playbackRegion.padding(.vertical, 12).padding(.leading, 12)
+                    playbackRegion.padding(.vertical, 5).padding(.leading, 12)
                     controls().padding(.trailing, 12)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .modifier(NativeLibraryHoverSurface(palette: palette, selected: selected, hovered: hovered))
+        .background(selected || hovered ? palette.raised : layout == .gallery ? palette.panel : .clear,
+                    in: RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .bottom) {
+            if layout == .list { Rectangle().fill(palette.line.opacity(0.55)).frame(height: 1).padding(.leading, 68) }
+        }
         .onHover { hovered = $0 }
         .zIndex(hovered ? 1 : 0)
     }
@@ -48,7 +52,7 @@ struct NativeLibrarySongRow<Controls: View>: View {
                 }
             } else {
                 HStack(spacing: 14) {
-                    artwork.frame(width: 48, height: 48)
+                    artwork.frame(width: 42, height: 42)
                     labels
                     if let duration = song.duration {
                         Text(playbackTime(duration)).font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.quiet)
@@ -77,8 +81,8 @@ struct NativeLibrarySongRow<Controls: View>: View {
     private var labels: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(song.title).font(.system(size: 13, weight: .medium)).lineLimit(2)
-            Text(song.artist.isEmpty ? sourceName : song.artist).font(.system(size: 12)).foregroundStyle(palette.secondary).lineLimit(1)
-            if let album = song.album, !album.isEmpty { Text(album).font(.system(size: 11)).foregroundStyle(palette.quiet).lineLimit(1) }
+            Text(layout == .list ? [song.artist.isEmpty ? sourceName : song.artist, song.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") : (song.artist.isEmpty ? sourceName : song.artist)).font(.system(size: 12)).foregroundStyle(palette.secondary).lineLimit(1)
+            if layout == .gallery, let album = song.album, !album.isEmpty { Text(album).font(.system(size: 11)).foregroundStyle(palette.quiet).lineLimit(1) }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
     private var sourceName: String {
