@@ -50,6 +50,7 @@ nonisolated private final class LibraryDiskFixture: NativeLibraryPersisting, @un
     var paged = false
     var failsNextPage = false
     var pageRequests = 0
+    var catalogRequests = 0
     var pageDelay: Duration = .zero
     func playlists() async throws -> [NativeLibraryPlaylist] {
         let captured = entries
@@ -75,6 +76,7 @@ nonisolated private final class LibraryDiskFixture: NativeLibraryPersisting, @un
         return .init(items: Array(values.dropFirst(offset).prefix(60)), nextCursor: paged && values.count > offset + 60 ? String(offset + 60) : nil)
     }
     func catalogPage(_ section: NativeLibrarySection, cursor: String?, query: String, filter: NativeLibraryGroupFilter?) async throws -> NativeLibraryCatalogPage {
+        catalogRequests += 1
         let values = NativeLibraryCollection.songs(playlists: entries, imported: []).filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
         let offset = Int(cursor ?? "0") ?? 0
         let page = paged ? Array(values.dropFirst(offset).prefix(60)) : values
@@ -217,10 +219,16 @@ nonisolated private final class LibraryHTTPFixture: URLProtocol, @unchecked Send
         pagingService.entries = (0..<45).map { index in NativeLibraryPlaylist(id: "server:page-\(index)", name: "Playlist \(index)", description: nil, artwork: nil, source: "SYNCBEATS", songs: pageSongs) }
         let pagedStore = NativeLibraryStore(disk: LibraryDiskFixture(), factory: { _ in pagingService })
         await pagedStore.load(for: credentials("paging"))
-        check(pagedStore.playlists.count == 40 && pagedStore.songs.isEmpty, "Initial Library loads metadata without song arrays")
+        check(pagedStore.playlists.count == 40 && pagedStore.playlists.allSatisfy { $0.songs.isEmpty } &&
+              pagedStore.songs.count == 60, "Home loads playlist metadata and one page of songs for suggestions")
         check(pagedStore.playlists.first?.displayedCount == 130 && pagedStore.savedYoutubeIDs.count == 130, "Metadata preserves full counts and saved identities beyond loaded pages")
         await pagedStore.open(.songs)
-        check(pagedStore.songs.count == 60 && pagedStore.hasMore, "Songs view fetches only the first song page")
+        check(pagedStore.songs.count == 60 && pagedStore.hasMore && pagingService.pageRequests == 1,
+              "Songs reuses the first page loaded for Home")
+        let completeLibrary = try await pagedStore.collectionForPlayback(query: "")
+        check(completeLibrary.map(\.id) == pageSongs.map(\.id), "Collection playback includes all 130 songs in title order")
+        let matchingLibrary = try await pagedStore.collectionForPlayback(query: "Page 129")
+        check(matchingLibrary.map(\.id) == ["page-129"], "Collection playback honors search beyond the first page")
         await pagedStore.loadMore()
         check(pagedStore.songs.count == 120, "Song pagination appends the next page without duplicates")
         await pagedStore.open(.playlists)
@@ -370,7 +378,7 @@ nonisolated private final class LibraryHTTPFixture: URLProtocol, @unchecked Send
         let railLibrary = NativeLibraryStore(disk: LibraryDiskFixture(), factory: { _ in pagingService })
         await railLibrary.load(for: credentials("navigation-preview")); await railLibrary.open(.playlists)
         for (width, height, name) in [(1160.0, 720.0, "desktop"), (530.0, 440.0, "compact")] {
-            let view = NativeCollectionWorkspace(section: .constant(.playlists), library: railLibrary, room: room, palette: palette, onOpenPlayer: {}, onSave: { _ in })
+            let view = NativeCollectionWorkspace(section: .constant(.playlists), library: railLibrary, room: room, palette: palette, home: { EmptyView() })
                 .frame(width: width, height: height)
             let host = NSHostingView(rootView: view)
             host.frame = NSRect(x: 0, y: 0, width: width, height: height)
@@ -510,6 +518,94 @@ nonisolated private final class LibraryHTTPFixture: URLProtocol, @unchecked Send
             host.frame = NSRect(x: 0, y: 0, width: 340, height: 360); host.layoutSubtreeIfNeeded()
             check(host.fittingSize.width <= 341, "Playlist \(action.id) dialog fits a compact window")
         }
+
+        let cacheService = LibraryServiceFixture(); cacheService.paged = true
+        let sortSongs = [
+            NativeLibrarySong(id: "sort-1", title: "Zebra", artist: "Banda", album: "Alpha", artwork: nil, thumbnail: nil, duration: 180, youtubeID: "00000000001", source: "SYNCBEATS"),
+            NativeLibrarySong(id: "sort-2", title: "Alpha", artist: "Aaron", album: "Beta", artwork: nil, thumbnail: nil, duration: 200, youtubeID: "00000000002", source: "SYNCBEATS"),
+            NativeLibrarySong(id: "sort-3", title: "Mango", artist: "", album: "Gamma", artwork: nil, thumbnail: nil, duration: 190, youtubeID: "00000000003", source: "SYNCBEATS")
+        ]
+        let extraSongs = (4...130).map { index in
+            NativeLibrarySong(id: "cache-\(index)", title: "Cache \(String(format: "%03d", index))", artist: "Artist \(index % 5)", album: "Album \(index % 4)", artwork: nil, thumbnail: nil, duration: 180, youtubeID: String(format: "%011d", index), source: "SYNCBEATS")
+        }
+        let allCacheSongs = sortSongs + extraSongs
+        cacheService.entries = (0..<45).map { index in
+            NativeLibraryPlaylist(id: "server:cache-\(index)", name: "Cache Playlist \(index)", description: nil, artwork: nil, source: "SYNCBEATS", songs: allCacheSongs)
+        }
+        let cachedStore = NativeLibraryStore(disk: LibraryDiskFixture(), factory: { _ in cacheService })
+        await cachedStore.load(for: credentials("cache"))
+        await cachedStore.open(.songs)
+        let initialPageRequests = cacheService.pageRequests
+        let initialCatalogRequests = cacheService.catalogRequests
+        await cachedStore.open(.playlists)
+        await cachedStore.open(.albums)
+        await cachedStore.open(.artists)
+        let afterFirstVisitsPages = cacheService.pageRequests
+        let afterFirstVisitsCatalog = cacheService.catalogRequests
+        await cachedStore.open(.songs)
+        await cachedStore.open(.playlists)
+        await cachedStore.open(.albums)
+        await cachedStore.open(.artists)
+        check(cacheService.pageRequests == afterFirstVisitsPages && cacheService.catalogRequests == afterFirstVisitsCatalog && initialPageRequests >= 1 && initialCatalogRequests >= 1,
+              "Switching across cached Library tabs reuses loaded data without reloading")
+        await cachedStore.open(.songs, query: "Cache 129")
+        check(cachedStore.songs.map(\.id) == ["cache-129"], "Filtered song search fetches matching results")
+        let catalogBeforeClear = cacheService.catalogRequests
+        await cachedStore.open(.songs, query: "")
+        check(cachedStore.songs.count == 60 && cacheService.catalogRequests == catalogBeforeClear,
+              "Clearing search restores cached full Library songs without a network reload")
+
+        let tailSong = NativeLibrarySong(id: "tail-unresolved", title: "Zzz Tail", artist: "Late Artist", album: "Late Album", artwork: nil, thumbnail: nil, duration: 175, youtubeID: nil, source: "APPLE_MUSIC")
+        cacheService.entries[0].songs.append(tailSong)
+        let partialStore = NativeLibraryStore(disk: LibraryDiskFixture(), factory: { _ in cacheService })
+        await partialStore.load(for: credentials("partial-resolve"))
+        await partialStore.open(.songs)
+        check(!partialStore.songs.contains(where: { $0.id == tailSong.id }), "Tail song starts outside page 1")
+        let resolvedTail = try await partialStore.resolveForPlayback(tailSong)
+        check(resolvedTail.youtubeID == "abcdefghijk", "Shuffle playback resolves songs outside the first loaded page without rejecting acceptMatch")
+
+        let prefetchService = LibraryServiceFixture(); prefetchService.paged = true
+        prefetchService.entries = cacheService.entries
+        let prefetchStore = NativeLibraryStore(disk: LibraryDiskFixture(), prefetchesAll: true, factory: { _ in prefetchService })
+        await prefetchStore.load(for: credentials("prefetch"))
+        for _ in 0..<80 {
+            await prefetchStore.open(.songs)
+            if !prefetchStore.hasMore && prefetchStore.playlists.count == 45
+                && prefetchStore.albums.count >= 4 && prefetchStore.artists.count >= 5 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        await prefetchStore.open(.playlists)
+        check(prefetchStore.playlists.count == 45 && !prefetchStore.hasMore, "Background prefetch caches all playlists beyond page 1")
+        await prefetchStore.open(.songs)
+        check(prefetchStore.songs.count == (allCacheSongs.count + 1) && !prefetchStore.hasMore, "Background prefetch caches all songs beyond page 1")
+        await prefetchStore.open(.albums)
+        let albumCount = prefetchStore.albums.count
+        await prefetchStore.open(.artists)
+        let artistCount = prefetchStore.artists.count
+        check(albumCount >= 4 && artistCount >= 5, "Background prefetch populates albums and artists caches")
+        let catalogBeforePlayback = prefetchService.catalogRequests
+        let sortedForPlayback = try await prefetchStore.collectionForPlayback(query: "", sort: .titleDescending)
+        check(prefetchService.catalogRequests == catalogBeforePlayback && sortedForPlayback.count == (allCacheSongs.count + 1),
+              "Cached full library collection skips network refetches on Play/Shuffle")
+
+        let sortedTitleAsc = NativeLibraryCollection.sorted(sortSongs, by: .titleAscending)
+        let sortedTitleDesc = NativeLibraryCollection.sorted(sortSongs, by: .titleDescending)
+        let sortedArtistAsc = NativeLibraryCollection.sorted(sortSongs, by: .artistAscending)
+        let sortedArtistDesc = NativeLibraryCollection.sorted(sortSongs, by: .artistDescending)
+        check(sortedTitleAsc.map(\.id) == ["sort-2", "sort-3", "sort-1"], "Name (A-Z) sorts titles ascending")
+        check(sortedTitleDesc.map(\.id) == ["sort-1", "sort-3", "sort-2"], "Name (Z-A) sorts titles descending")
+        check(sortedArtistAsc.map(\.id) == ["sort-2", "sort-1", "sort-3"], "Artist (A-Z) sorts artists ascending with empty artists last")
+        check(sortedArtistDesc.map(\.id) == ["sort-1", "sort-2", "sort-3"], "Artist (Z-A) sorts artists descending with empty artists last")
+        check(sortedForPlayback.first?.id == "tail-unresolved" && sortedForPlayback.last?.id == "sort-2",
+              "Playback collection respects descending title sort across the entire library")
+        let artistDescPlayback = try await prefetchStore.collectionForPlayback(query: "", sort: .artistDescending)
+        check(artistDescPlayback.first?.id == "tail-unresolved" && artistDescPlayback.last?.id == "sort-3",
+              "Playback collection respects descending artist sort with empty artists last")
+
+        let compactSongsView = NativeLibraryPage(section: .constant(.songs), library: prefetchStore, room: room, palette: palette)
+        let compactSongsHost = NSHostingView(rootView: compactSongsView.frame(width: 320, height: 520))
+        compactSongsHost.frame = NSRect(origin: .zero, size: CGSize(width: 320, height: 520)); compactSongsHost.layoutSubtreeIfNeeded()
+        check(compactSongsHost.fittingSize.width <= 321, "Songs page with sort menu fits a 320-point compact host")
         print("\(count) native library checks passed")
     }
 }

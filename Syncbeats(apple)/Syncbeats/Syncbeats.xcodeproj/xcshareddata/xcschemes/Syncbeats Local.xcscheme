@@ -52,7 +52,7 @@
       <EnvironmentVariables>
          <EnvironmentVariable
             key = "SYNCBEATS_API_URL"
-            value = "http://10.3.1.239:4000"
+            value = "http://localhost:4000"
             isEnabled = "YES">
          </EnvironmentVariable>
          <EnvironmentVariable

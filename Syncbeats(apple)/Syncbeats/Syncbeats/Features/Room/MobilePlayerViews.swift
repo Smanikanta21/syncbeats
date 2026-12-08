@@ -16,7 +16,7 @@ struct MobileRoomMiniPlayer: View {
                             .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(room.currentTrack?.title ?? "Choose your first track").font(.system(size: 13, weight: .medium)).lineLimit(1)
-                            Text(room.localAudioSuspended ? "Tap Play to resume audio" : room.currentTrack?.artistLabel ?? "Your shared room is ready")
+                            Text(!room.playOnThisDevice ? "Audio off on this device" : room.localAudioSuspended ? "Tap Play to resume audio" : room.isLocalMode ? "Local playback · Room off" : room.currentTrack?.artistLabel ?? "Your shared room is ready")
                                 .font(.system(size: 11)).foregroundStyle(palette.secondary).lineLimit(1)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }.contentShape(Rectangle())

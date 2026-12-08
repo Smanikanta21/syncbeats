@@ -160,6 +160,57 @@ struct NativeAccountArtworkVerification {
         check(fallback == imageData as Data, "Failed supplied artwork falls back to matched metadata")
         let sparse = await resolver.imageData(for: AlbumArtworkRequest(title: "The Song", artist: nil, suppliedURL: URL(string: "https://fixture.invalid/broken"), sourceID: "abcdefghijk"))
         check(sparse == imageData as Data, "A sparse snapshot retains the discovered artist when artwork fails")
+        let matteContext = CGContext(data: nil, width: 480, height: 360, bitsPerComponent: 8,
+                                    bytesPerRow: 480, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+        matteContext.setFillColor(gray: 0, alpha: 1)
+        matteContext.fill(CGRect(x: 0, y: 0, width: 480, height: 360))
+        matteContext.setFillColor(gray: 0.7, alpha: 1)
+        matteContext.fill(CGRect(x: 0, y: 45, width: 480, height: 270))
+        let unpadded = DiscoveryArtworkDecoder.removingVideoMatte(from: matteContext.makeImage()!)
+        check(unpadded.width == 480 && unpadded.height == 270, "Thumbnail padding is removed before square aspect fill")
+        matteContext.setFillColor(gray: 0, alpha: 1)
+        matteContext.fill(CGRect(x: 0, y: 0, width: 480, height: 360))
+        matteContext.setFillColor(gray: 0.7, alpha: 1)
+        matteContext.fill(CGRect(x: 20, y: 60, width: 440, height: 240))
+        let darkEdgeUnpadded = DiscoveryArtworkDecoder.removingVideoMatte(from: matteContext.makeImage()!)
+        check(darkEdgeUnpadded.width == 480 && darkEdgeUnpadded.height == 240,
+              "Dark-bordered widescreen thumbnails still remove top and bottom letterbox bars")
+        matteContext.setFillColor(gray: 0, alpha: 1)
+        matteContext.fill(CGRect(x: 0, y: 0, width: 480, height: 360))
+        matteContext.setFillColor(gray: 0.7, alpha: 1)
+        matteContext.fill(CGRect(x: 60, y: 0, width: 360, height: 360))
+        let pillarRemoved = DiscoveryArtworkDecoder.removingVideoMatte(from: matteContext.makeImage()!)
+        check(pillarRemoved.width == 360 && pillarRemoved.height == 360,
+              "Centered square album art removes left and right pillarbox bars")
+        matteContext.fill(CGRect(x: 420, y: 0, width: 60, height: 360))
+        check(DiscoveryArtworkDecoder.removingVideoMatte(from: matteContext.makeImage()!).width == 480,
+              "A dark vertical edge on just one side preserves the original picture")
+        let squareContext = CGContext(data: nil, width: 360, height: 360, bitsPerComponent: 8,
+                                      bytesPerRow: 360, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+        squareContext.setFillColor(gray: 0, alpha: 1)
+        squareContext.fill(CGRect(x: 0, y: 0, width: 360, height: 360))
+        squareContext.setFillColor(gray: 0.7, alpha: 1)
+        squareContext.fill(CGRect(x: 60, y: 60, width: 240, height: 240))
+        let untouchedSquare = DiscoveryArtworkDecoder.removingVideoMatte(from: squareContext.makeImage()!)
+        check(untouchedSquare.width == 360 && untouchedSquare.height == 360,
+              "Square album covers remain untouched even with dark outer framing")
+        matteContext.setFillColor(gray: 0, alpha: 1)
+        matteContext.fill(CGRect(x: 0, y: 0, width: 480, height: 360))
+        matteContext.setFillColor(gray: 0.7, alpha: 1)
+        matteContext.fill(CGRect(x: 0, y: 45, width: 480, height: 315))
+        check(DiscoveryArtworkDecoder.removingVideoMatte(from: matteContext.makeImage()!).height == 360,
+              "A dark edge on just one side preserves the original picture")
+        matteContext.setFillColor(gray: 0, alpha: 1)
+        matteContext.fill(CGRect(x: 0, y: 0, width: 480, height: 360))
+        matteContext.setFillColor(gray: 0.7, alpha: 1)
+        matteContext.fill(CGRect(x: 0, y: 45, width: 480, height: 270))
+        let matteData = NSMutableData()
+        let matteDest = CGImageDestinationCreateWithData(matteData, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(matteDest, matteContext.makeImage()!, nil)
+        check(CGImageDestinationFinalize(matteDest), "Matte artwork fixture encodes")
+        let roomDecoded = RoomArtworkCache.decode(matteData as Data, pixels: 512)
+        check(roomDecoded?.image.width == 480 && roomDecoded?.image.height == 270,
+              "Player artwork cache removes letterbox mattes during decode")
         let decoded = DiscoveryArtworkDecoder.decode(imageData as Data)
         check(decoded?.image.width == 32, "Discovery artwork decodes a bounded thumbnail")
         check((decoded?.tint.red ?? 0) > (decoded?.tint.green ?? 1) * 1.5 && (decoded?.tint.red ?? 0) > (decoded?.tint.blue ?? 1) * 1.5, "Artwork glow tint comes from the cover pixels")

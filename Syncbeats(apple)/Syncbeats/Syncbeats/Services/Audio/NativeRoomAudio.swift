@@ -377,6 +377,8 @@ nonisolated private final class NativeAudioRenderer: @unchecked Sendable {
         queue.async { [self] in
             dualRouteEnabled = enabled
             reportMobileFallback = onFallback
+            engine.stop()
+            if sessionActive { try? AVAudioSession.sharedInstance().setActive(false) }
             sessionActive = false
             replaceEngine(with: AVAudioEngine())
         }
@@ -452,20 +454,39 @@ nonisolated private final class NativeAudioRenderer: @unchecked Sendable {
         guard !sessionActive else { return }
         let session = AVAudioSession.sharedInstance()
         if #available(iOS 26.2, *), dualRouteEnabled {
+            let selectedAccessory = session.currentRoute.outputs.first {
+                [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE].contains($0.portType)
+            }
             do {
                 try session.setCategory(.multiRoute, mode: .dualRoute, options: [.allowBluetoothHFP])
                 try session.setActive(true)
-                let channels = MobileAudioOutputs.channels()
+                if let selectedAccessory, let input = session.availableInputs?.first(where: {
+                    [.bluetoothHFP, .bluetoothLE].contains($0.portType) &&
+                        ($0.uid == selectedAccessory.uid || $0.portName == selectedAccessory.portName)
+                }) {
+                    try? session.setPreferredInput(input)
+                }
+                let channels = MobileAudioOutputs.channels().filter { $0.count > 0 }
                 guard channels.count > 1 else { throw AudioOutputFailure.unavailable }
-                if speakerMixer != nil && outputChannels != channels { replaceEngine(with: AVAudioEngine()) }
+                // The hardware channel count can change when the session switches to dual route.
+                replaceEngine(with: AVAudioEngine())
                 outputChannels = channels
                 try startEngine()
                 sessionActive = true
                 return
             } catch {
+                Task { @MainActor in NativeDiagnostics.failure("Audio", "Activate iOS dual output", error: error) }
                 dualRouteEnabled = false
+                engine.stop()
+                try? session.setActive(false)
+                try? session.setPreferredInput(nil)
                 reportMobileFallback?()
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+                try session.setActive(true)
                 replaceEngine(with: AVAudioEngine())
+                outputChannels = MobileAudioOutputs.channels()
+                sessionActive = true
+                return
             }
         }
         try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
@@ -631,7 +652,7 @@ final class NativeRoomAudio {
             Task { @MainActor [weak self] in
                 guard let self, self.dualRouteRequestID == requestID, self.dualRouteEnabled else { return }
                 self.dualRouteEnabled = false
-                self.outputError = "Dual output is unavailable for this audio route."
+                self.outputError = "This route couldn't play on both outputs. iOS requires an accessory with a supported microphone and speaker route."
                 self.updateOutputs(MobileAudioOutputs.current())
             }
         }
@@ -642,6 +663,7 @@ final class NativeRoomAudio {
     private(set) var equalizer: NativeEqualizer
     private(set) var loadedKey: String?
     private(set) var failedKey: String?
+    private var failedDuringNetworkChange = false
     private(set) var duration: Double?
     private(set) var loading = false
     private(set) var error: String?
@@ -731,6 +753,7 @@ final class NativeRoomAudio {
             catch {
                 guard self.generation == loadGeneration, !Task.isCancelled else { return }
                 loading = false; failedKey = key; preparedKey = nil
+                failedDuringNetworkChange = NativeAudioPrefetch.isNetworkInterruption(error)
                 NativeDiagnostics.failure("Audio", "Prepare track", error: error)
                 self.error = "Your \(NativeDevice.name) couldn't load the audio. \(error.localizedDescription)"
                 onFailure?(self.error!)
@@ -805,12 +828,20 @@ final class NativeRoomAudio {
         rendering = false; renderer.pause(generation: generation)
         meter.reset()
     }
+    func clearNetworkFailure() {
+        guard failedDuringNetworkChange else { return }
+        failedDuringNetworkChange = false
+        failedKey = nil
+        error = nil
+    }
+
     func reset() {
         loadTask?.cancel(); loadTask = nil; correctionTask?.cancel(); correctionTask = nil
         generation = UUID(); scheduleID = UUID(); rendering = false; completed = false
         correctionCount = 0; lastCorrectionMS = 0
         renderer.reset(generation: generation)
         loadedKey = nil; failedKey = nil; preparedKey = nil; duration = nil; loading = false; error = nil
+        failedDuringNetworkChange = false
     }
 }
 

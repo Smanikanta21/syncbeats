@@ -17,6 +17,7 @@ import { getSocket } from "../../lib/socket";
 import { useVisualizer } from "../../context/VisualizerContext";
 
 import { useRoomSearch } from "../../context/RoomSearchContext";
+import { useSyncInfo } from "../../context/SyncContext";
 
 interface SearchTabProps {
   roomId: string;
@@ -47,6 +48,7 @@ const YoutubeGlyph = ({ size = 14 }: { size?: number }) => (
 export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, onModeChange, onLoadingStateChange, isSearchOnly, onSuccess, onPlaylistViewChange, onImportingStateChange, onHasContentChange, onErrorStateChange, isPlaying = false, hasTrack = false }: SearchTabProps) {
   const { token, user } = useAuth();
   const upload = useUpload();
+  const { localOnlyMode, enqueueLocalTrack } = useSyncInfo();
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const [mode, setMode] = useState<"youtube" | "spotify" | null>(initialMode || "youtube");
@@ -810,6 +812,18 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
         videoId = result.url.split(":")[1];
       } else {
         videoId = result.url.split("v=")[1]?.split("&")[0] || result.url.split("youtu.be/")[1]?.split("?")[0];
+      }
+
+      if (localOnlyMode) {
+        enqueueLocalTrack({
+          trackUrl: videoId ? `youtube:${videoId}` : result.url,
+          title: result.title,
+          artist: result.channelTitle || result.artist,
+          thumbnail: result.thumbnail,
+        }, shouldPlayNow);
+        setAddedSongs(prev => new Set(prev).add(result.url));
+        onSuccess?.();
+        return;
       }
 
       // Instantly stop the current playing song so the user doesn't hear it while waiting

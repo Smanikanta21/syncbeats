@@ -49,6 +49,7 @@ final class NativeHybridRelay {
     @ObservationIgnored private var probing = false
     @ObservationIgnored private var cache: NativeAudioPrefetch?
     @ObservationIgnored private var foreground = true
+    @ObservationIgnored private var localPathAvailable = true
     @ObservationIgnored private let localAddresses: @Sendable () -> [String]
     @ObservationIgnored var renewCredential: (() -> Void)?
     /// Only a fresh direct-cloud estimate can be relayed; never chain LAN clocks.
@@ -110,6 +111,16 @@ final class NativeHybridRelay {
         if foreground { startNetwork(); renewCredential?() }
         else { stopNetwork() }
     }
+    func setLocalPathAvailable(_ available: Bool) {
+        guard localPathAvailable != available else { return }
+        localPathAvailable = available
+        if available {
+            startNetwork()
+        } else {
+            stopNetwork()
+            lastAudioSource = "Cloud"
+        }
+    }
     func stop() {
         credential = nil; members = []; ownID = ""; permittedKeys = []
         stopNetwork(); renewalTask?.cancel(); renewalTask = nil
@@ -120,7 +131,7 @@ final class NativeHybridRelay {
                             ownID: ownID, memberIDs: members)
     }
     private func startNetwork() {
-        guard foreground, let credential, credential.valid, listener == nil, members.contains(ownID) else { return }
+        guard foreground, localPathAvailable, let credential, credential.valid, listener == nil, members.contains(ownID) else { return }
         localNetworkUnavailable = false
         let queue = DispatchQueue(label: "in.syncbeats.peer.discovery", qos: .utility)
         let generation = networkGeneration
@@ -266,12 +277,13 @@ final class NativeHybridRelay {
         }
     }
     func file(for key: String) async throws -> NativeAudioFile? {
+        guard localPathAvailable else { return nil }
         // Let the join credential and Bonjour arrive before spending WAN bytes.
         if foreground && members.count > 1 {
             let limit = ProcessInfo.processInfo.systemUptime + 1.2
             while !peers.contains(where: \.usable), ProcessInfo.processInfo.systemUptime < limit {
                 try Task.checkCancellation()
-                guard foreground, permittedKeys.contains(key) else { return nil }
+                guard foreground, localPathAvailable, permittedKeys.contains(key) else { return nil }
                 try await Task.sleep(for: .milliseconds(60))
             }
         }
@@ -294,7 +306,7 @@ final class NativeHybridRelay {
                 guard reply.kind == "file", let bytes = reply.bytes, let digest = reply.digest else { throw NativePeerFailure.malformed }
                 let file = try await channel.receiveFile(bytes: bytes, digest: digest)
                 try Task.checkCancellation()
-                guard self.credential == credential else { throw CancellationError() }
+                guard localPathAvailable, self.credential == credential else { return nil }
                 lastAudioSource = "Local"; return file
             } catch {
                 try Task.checkCancellation()

@@ -21,9 +21,9 @@ final class AppModel {
     var accountPage: AccountPage?
     var workspaceSection: NativeLibrarySection = .home
     var accountMode: AccountMode = .login
-    var introIndex = 0
     var account: Account?
     var roomID: String?
+    private(set) var personalRoomID: String?
     var errorMessage: String?
     var notice: String?
     var email = ""
@@ -116,7 +116,7 @@ final class AppModel {
         phase = .authentication
     }
 
-    func showIntroduction() { introIndex = 0; errorMessage = nil; phase = .introduction }
+    func showIntroduction() { errorMessage = nil; phase = .introduction }
 
     static func normalizedEmail(_ raw: String) throws -> String {
         let email = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -198,7 +198,8 @@ final class AppModel {
         try store.save(response.token)
         token = response.token
         account = response.user
-        roomID = response.defaultRoomId
+        personalRoomID = response.defaultRoomId
+        roomID = personalRoomID
     }
 
     func updateProfileName(_ name: String) async throws {
@@ -232,8 +233,32 @@ final class AppModel {
         guard roomID == nil, let token, !isLoadingRoom else { return }
         isLoadingRoom = true
         defer { isLoadingRoom = false }
-        do { roomID = try await api.room(token: token); errorMessage = nil }
+        do {
+            let code = try await api.room(token: token)
+            guard self.token == token, roomID == nil else { return }
+            personalRoomID = code
+            roomID = code
+            errorMessage = nil
+        }
         catch { errorMessage = Self.message(for: error) }
+    }
+
+    func joinRoom(code: String) async throws {
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            throw AuthFailure.invalidInput("Enter a six-digit room code.")
+        }
+        guard phase == .signedIn, let token, code != roomID else { return }
+        try await api.checkRoom(code: code, token: token)
+        try Task.checkCancellation()
+        guard phase == .signedIn, self.token == token else { return }
+        roomID = code
+    }
+
+    func returnToPersonalRoom() async {
+        guard phase == .signedIn else { return }
+        roomID = personalRoomID
+        await loadRoom()
     }
 
     func resendVerification() async {
@@ -253,6 +278,7 @@ final class AppModel {
             token = nil
             account = nil
             roomID = nil
+            personalRoomID = nil
             restorationError = nil
             enterAccount()
         } catch { errorMessage = Self.message(for: error) }

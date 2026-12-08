@@ -99,6 +99,7 @@ export class SyncController {
   // ── Drift state ──
   private _currentRate: number = 1;
   private _crossfadeTimer: ReturnType<typeof setTimeout> | null = null;
+  private _localOutputEnabled: boolean = true;
   private _lastDriftReport: DriftReport = {
     driftMs: 0,
     tier: 'synced',
@@ -380,7 +381,30 @@ export class SyncController {
   // Only executes if gen is still current.
   // ─────────────────────────────────────────────────────────────────────────
 
+  setLocalOutputEnabled(enabled: boolean): void {
+    if (this._localOutputEnabled === enabled) return;
+    this._localOutputEnabled = enabled;
+    const audio = this._audioRef?.current;
+    if (!enabled) {
+      this._cancelCrossfade();
+      if (audio) {
+        audio.pauseAt(this.getExpectedPosition());
+        if (audio.setPlaybackRate) audio.setPlaybackRate(1);
+        this._currentRate = 1;
+      }
+      this._lastDriftReport = { driftMs: 0, tier: 'synced', correctionApplied: false, playbackRate: 1 };
+    } else if (this._intent.state === 'playing' && this._intent.startEpoch != null) {
+      this.correctDrift();
+    }
+    this._notify();
+  }
+
+  getLocalOutputEnabled(): boolean {
+    return this._localOutputEnabled;
+  }
+
   applyScheduleIfCurrent(capturedGen: number, payload: any, clockOffset: number): void {
+    if (!this._localOutputEnabled) return;
     if (!this.isGenCurrent(capturedGen) || this._endedGen === capturedGen) return;
     if (this._intent.state !== 'playing') return;
     const audio = this._audioRef?.current;
@@ -411,10 +435,10 @@ export class SyncController {
     const audio = this._audioRef?.current;
     if (!audio) return;
 
-    // ── If we should be paused/idle, force audio stopped ──
-    if (this._intent.state !== 'playing' || this._intent.startEpoch == null) {
+    // ── If local output is disabled or we should be paused/idle, force audio stopped ──
+    if (!this._localOutputEnabled || this._intent.state !== 'playing' || this._intent.startEpoch == null) {
       if (audio.isPlaying) {
-        audio.pauseAt(this._intent.pauseOffset);
+        audio.pauseAt(this._localOutputEnabled ? this._intent.pauseOffset : this.getExpectedPosition());
         if (audio.setPlaybackRate) audio.setPlaybackRate(1);
         this._currentRate = 1;
       }

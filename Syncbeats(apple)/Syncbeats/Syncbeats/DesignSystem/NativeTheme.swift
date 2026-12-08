@@ -2,17 +2,17 @@ import SwiftUI
 
 struct NativePalette {
     let light: Bool
-    var background: Color { Color(hex: light ? 0xF7F5EF : 0x171C1A) }
-    var panel: Color { Color(hex: light ? 0xFFFDF8 : 0x1C211F) }
-    var raised: Color { Color(hex: light ? 0xEEECE4 : 0x262C28) }
-    var text: Color { Color(hex: light ? 0x272C28 : 0xF4F5EF) }
-    var secondary: Color { Color(hex: light ? 0x5D665E : 0xB7BAB5) }
-    var quiet: Color { Color(hex: light ? 0x626C62 : 0x929B93) }
-    var gold: Color { Color(hex: light ? 0x856635 : 0xCCB184) }
-    var line: Color { text.opacity(light ? 0.10 : 0.09) }
-    var ready: Color { Color(hex: light ? 0x41653A : 0xA4BD9E) }
-    var error: Color { Color(hex: light ? 0x9C3D27 : 0xF3B7A3) }
-    var buttonText: Color { Color(hex: light ? 0xFFFDF8 : 0x252920) }
+    var background: Color { Color(hex: light ? 0xF7F5EF : 0x0E0F0F) }
+    var panel: Color { Color(hex: light ? 0xFFFDF8 : 0x181A1B) }
+    var raised: Color { Color(hex: light ? 0xEEECE4 : 0x26282A) }
+    var text: Color { Color(hex: light ? 0x272C28 : 0xEAEAE8) }
+    var secondary: Color { Color(hex: light ? 0x5D665E : 0xA8A8A6) }
+    var quiet: Color { Color(hex: light ? 0x626C62 : 0x8E8E8C) }
+    var gold: Color { Color(hex: light ? 0x856635 : 0xEAEAE8) }
+    var line: Color { text.opacity(0.10) }
+    var ready: Color { Color(hex: light ? 0x41653A : 0x53B983) }
+    var error: Color { Color(hex: light ? 0x9C3D27 : 0xF96666) }
+    var buttonText: Color { Color(hex: light ? 0xFFFDF8 : 0x0E0F0F) }
 }
 
 struct NativeButtonStyle: ButtonStyle {

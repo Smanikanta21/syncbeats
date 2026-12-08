@@ -127,24 +127,34 @@ struct RoomTransport: View {
 struct RoomProgress: View {
     let room: RoomSession
     let palette: NativePalette
+    var inlineTimes = false
     @State private var scrub: Double?
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let duration = room.duration ?? 0
             let position = max(0, scrub ?? room.position(at: context.date))
             let displayPosition = duration > 0 ? min(position, duration) : 0
-            VStack(spacing: 4) {
-                Slider(value: Binding(get: { displayPosition }, set: { scrub = $0 }), in: 0...max(1, duration)) { editing in
+            let slider = Slider(value: Binding(get: { displayPosition }, set: { scrub = $0 }), in: 0...max(1, duration)) { editing in
                     if !editing, let scrub { room.seek(to: scrub); self.scrub = nil }
                 }
                 .controlSize(.small).tint(palette.gold)
                 .disabled(duration <= 0 || !room.canControl)
                 .accessibilityLabel("Playback position")
-                HStack {
+            if inlineTimes {
+                HStack(spacing: 8) {
                     Text(duration > 0 ? playbackTime(displayPosition) : "—:—")
-                    Spacer()
-                    Text(room.pendingPlay ? "Preparing players" : duration > 0 ? playbackTime(duration) : "—:—")
-                }.font(.system(size: 12, design: .monospaced)).monospacedDigit().foregroundStyle(palette.quiet)
+                    slider
+                    Text(duration > 0 ? playbackTime(duration) : "—:—")
+                }.font(.caption2.monospacedDigit()).foregroundStyle(palette.secondary)
+            } else {
+                VStack(spacing: 4) {
+                    slider
+                    HStack {
+                        Text(duration > 0 ? playbackTime(displayPosition) : "—:—")
+                        Spacer()
+                        Text(room.pendingPlay ? "Preparing players" : duration > 0 ? playbackTime(duration) : "—:—")
+                    }.font(.system(size: 12, design: .monospaced)).monospacedDigit().foregroundStyle(palette.quiet)
+                }
             }
         }.onChange(of: room.currentTrack?.id) { scrub = nil }
     }
@@ -155,8 +165,8 @@ struct RoomConnectionBadge: View {
     let palette: NativePalette
     var body: some View {
         HStack(spacing: 8) {
-            Circle().fill(room.canControl ? palette.ready : palette.quiet).frame(width: 6, height: 6)
-            Text(room.connection.label).font(.system(size: 12))
+            Circle().fill(room.isLocalMode ? palette.quiet : room.canControl ? palette.ready : palette.quiet).frame(width: 6, height: 6)
+            Text(room.isLocalMode ? "Local mode" : room.connection.label).font(.system(size: 12))
         }.foregroundStyle(palette.secondary)
     }
 }

@@ -8,6 +8,23 @@ enum NativeLibrarySection: String, CaseIterable, Identifiable {
     }
 }
 
+nonisolated enum NativeLibrarySongSort: String, CaseIterable, Identifiable, Sendable {
+    case titleAscending = "title_asc"
+    case titleDescending = "title_desc"
+    case artistAscending = "artist_asc"
+    case artistDescending = "artist_desc"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .titleAscending: "Name (A–Z)"
+        case .titleDescending: "Name (Z–A)"
+        case .artistAscending: "Artist (A–Z)"
+        case .artistDescending: "Artist (Z–A)"
+        }
+    }
+}
+
 nonisolated enum NativeLibraryArtwork {
     /// Only share remote covers; MusicKit may return artwork local to this device.
     static func remoteURL(in candidates: [String?]) -> String? {
@@ -170,6 +187,35 @@ nonisolated enum NativeLibraryCollection {
         return groups
             .map { key, tracks in .init(id: key, name: identities[tracks[0].artist]!.name, subtitle: "\(tracks.count) songs", songs: tracks) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+    static func sorted(_ songs: [NativeLibrarySong], by sort: NativeLibrarySongSort) -> [NativeLibrarySong] {
+        songs.sorted { lhs, rhs in
+            let order: ComparisonResult
+            switch sort {
+            case .titleAscending:
+                order = compare(lhs.title, rhs.title) ?? compare(lhs.artist, rhs.artist) ?? lhs.id.localizedStandardCompare(rhs.id)
+            case .titleDescending:
+                order = compare(rhs.title, lhs.title) ?? compare(lhs.artist, rhs.artist) ?? lhs.id.localizedStandardCompare(rhs.id)
+            case .artistAscending:
+                order = compareNonEmptyFirst(lhs.artist, rhs.artist, descending: false)
+                    ?? compare(lhs.title, rhs.title) ?? lhs.id.localizedStandardCompare(rhs.id)
+            case .artistDescending:
+                order = compareNonEmptyFirst(lhs.artist, rhs.artist, descending: true)
+                    ?? compare(lhs.title, rhs.title) ?? lhs.id.localizedStandardCompare(rhs.id)
+            }
+            return order == .orderedAscending
+        }
+    }
+    private static func compare(_ a: String, _ b: String) -> ComparisonResult? {
+        let result = a.localizedStandardCompare(b)
+        return result == .orderedSame ? nil : result
+    }
+    private static func compareNonEmptyFirst(_ a: String, _ b: String, descending: Bool) -> ComparisonResult? {
+        let aEmpty = a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let bEmpty = b.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if aEmpty != bEmpty { return aEmpty ? .orderedDescending : .orderedAscending }
+        let result = descending ? b.localizedStandardCompare(a) : a.localizedStandardCompare(b)
+        return result == .orderedSame ? nil : result
     }
 }
 

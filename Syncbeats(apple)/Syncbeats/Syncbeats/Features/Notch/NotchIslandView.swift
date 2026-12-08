@@ -51,6 +51,7 @@ struct NotchIslandView: View {
         .foregroundStyle(palette.text)
         // This AppKit panel stays onscreen while another app has focus and has no SwiftUI scene of its own.
         .environment(\.scenePhase, controller.panelVisible ? .active : .background)
+        .tint(palette.gold)
         .preferredColorScheme(.dark)
         .shadow(color: .black.opacity(0.16), radius: 5, x: 0, y: 3)
         .scaleEffect(scale, anchor: .top)
@@ -88,7 +89,7 @@ struct NotchIslandView: View {
             Button(action: controller.togglePlayback) {
                 ZStack {
                     if room.isPlaying && !controller.pointerInside && compactReveal > 0 {
-                        AudioSpectrumView(audio: room.audio, compact: true)
+                        AudioSpectrumView(audio: room.audio, compact: true, color: palette.gold)
                             .frame(width: 24, height: 18)
                     }
                     Image(systemName: room.isPlaying ? "pause.fill" : "play.fill")
@@ -131,7 +132,7 @@ struct NotchIslandView: View {
                     Label("Equalizer", systemImage: "slider.horizontal.3").font(.system(size: 11))
                     Spacer()
                     Color.clear.frame(width: 100, height: 24).overlay {
-                        if reveal > 0 { AudioSpectrumView(audio: room.audio) }
+                        if reveal > 0 { AudioSpectrumView(audio: room.audio, color: palette.gold) }
                     }
                 }
             }.buttonStyle(.plain).accessibilityLabel("Open equalizer for this Mac")

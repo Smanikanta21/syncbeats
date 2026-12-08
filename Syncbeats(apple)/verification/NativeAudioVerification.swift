@@ -447,6 +447,30 @@ import Foundation
             for _ in 0..<50 { if session.isPlaying && session.audio.rendering { break }; try await Task.sleep(for: .milliseconds(50)) }
             check(session.isPlaying && session.audio.rendering && session.position() >= 0.7 && session.position() < 2,
                   "Slider replay restores a cleared track on the current production protocol")
+            session.toggleShuffle()
+            for _ in 0..<40 { if !session.shuffle { break }; try await Task.sleep(for: .milliseconds(25)) }
+            check(!session.shuffle, "Shuffle toggles off cleanly before library shuffle verification")
+            let shuffleSongs = [
+                NativeLibrarySong(id: "shuffle-a", title: "Shuffle first", artist: "Fixture", album: nil, artwork: nil, thumbnail: nil, duration: 3, youtubeID: "aaaaaaaaaaa", source: "SYNCBEATS"),
+                NativeLibrarySong(id: "shuffle-skip", title: "Unresolvable", artist: "Fixture", album: nil, artwork: nil, thumbnail: nil, duration: 3, youtubeID: nil, source: "APPLE_MUSIC"),
+                NativeLibrarySong(id: "shuffle-b", title: "Shuffle second", artist: "Fixture", album: nil, artwork: nil, thumbnail: nil, duration: 3, youtubeID: nil, source: "APPLE_MUSIC"),
+                NativeLibrarySong(id: "shuffle-c", title: "Shuffle third", artist: "Fixture", album: nil, artwork: nil, thumbnail: nil, duration: 3, youtubeID: "fffffffffff", source: "SYNCBEATS")
+            ]
+            await session.playLibrary(shuffleSongs[0], in: shuffleSongs, syncShuffleMode: true, resolve: { song in
+                if song.id == "shuffle-skip" { throw AuthFailure.cancelled }
+                var matched = song; matched.youtubeID = "eeeeeeeeeee"; return matched
+            })
+            for _ in 0..<60 {
+                let keys = Set(session.queue.map { YouTubeIdentity.key(for: $0.trackUrl) })
+                if session.shuffle && session.isPlaying && session.audio.rendering
+                    && keys.contains("youtube:eeeeeeeeeee") && keys.contains("youtube:fffffffffff") { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let shuffledKeys = Set(session.queue.map { YouTubeIdentity.key(for: $0.trackUrl) })
+            check(session.shuffle && session.isPlaying && session.audio.rendering,
+                  "Library shuffle playback enables server shuffle mode and starts rendering")
+            check(shuffledKeys.contains("youtube:eeeeeeeeeee") && shuffledKeys.contains("youtube:fffffffffff"),
+                  "Library shuffle playback skips unresolvable songs and batches remaining tracks")
             session.disconnect()
             check(!session.localAudioSuspended, "Leaving a room clears interruption state")
             check(!session.audio.rendering && session.audio.loadedKey == nil, "Leaving room stops local rendering")

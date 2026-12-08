@@ -32,7 +32,19 @@ struct SessionRecoveryView: View {
         AccountPanel(width: 460) {
             VStack(spacing: 21) {
                 if model.phase == .restoring {
-                    NativeLoader(title: "Restoring your session", detail: "Returning to your room", palette: palette)
+                    VStack(spacing: 24) {
+                        ZStack {
+                            Circle().fill(RadialGradient(colors: [palette.gold.opacity(0.16), .clear],
+                                                         center: .center, startRadius: 8, endRadius: 95))
+                            ForEach([92, 111, 133], id: \.self) { diameter in
+                                Circle().strokeBorder(palette.gold.opacity(0.16), lineWidth: 1)
+                                    .frame(width: CGFloat(diameter), height: CGFloat(diameter))
+                            }
+                            NativeLoadingSignal(size: 62, foreground: palette.text,
+                                                secondary: palette.gold, surface: palette.background)
+                        }.frame(width: 190, height: 190).accessibilityHidden(true)
+                        Text("Restoring your session").font(.system(.title, design: .serif))
+                    }.accessibilityElement(children: .combine)
                 }
                 else {
                     BrandMark(palette: palette).frame(width: 64, height: 64)

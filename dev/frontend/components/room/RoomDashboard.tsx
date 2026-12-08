@@ -71,6 +71,19 @@ interface RoomDashboardProps {
   onLeave?: () => void;
   onSetParticipantVolume?: (socketId: string, vol: number) => void;
   onAddSong?: () => void;
+  playOnThisDevice?: boolean;
+  onSetPlayOnThisDevice?: (enabled: boolean) => void;
+  localOnlyMode?: boolean;
+  onSetLocalOnlyMode?: (enabled: boolean) => void;
+  onJumpToTrack?: (trackId: string) => void;
+  onToggleShuffle?: () => void;
+  onToggleRepeat?: () => void;
+  onToggleAutoplay?: () => void;
+  onRemoveTrack?: (itemId: string) => void;
+  onEnqueueLocalTrack?: (track: { trackUrl: string; title: string; artist?: string; thumbnail?: string; metadataSource?: 'library' }, playNow: boolean) => void;
+  onReorderLocalQueue?: (itemId: string, newIndex: number) => void;
+  onClearLocalQueue?: () => void;
+  onResetRoom?: () => void;
 
   // Pluggable Spatial Audio (componentized)
   spatialSlot?: React.ReactNode;
@@ -182,6 +195,10 @@ export function RoomDashboard({
   audio,
   onPlay, onPause, onNext, onPrev, onSeek, onTogglePrivate,
   onSetParticipantVolume, onAddSong,
+  playOnThisDevice = true, onSetPlayOnThisDevice,
+  localOnlyMode = false, onSetLocalOnlyMode,
+  onJumpToTrack, onToggleShuffle, onToggleRepeat, onToggleAutoplay,
+  onRemoveTrack, onEnqueueLocalTrack, onReorderLocalQueue, onClearLocalQueue, onResetRoom,
 }: RoomDashboardProps) {
   const router = useRouter();
   const { logout } = useAuth();
@@ -343,12 +360,15 @@ export function RoomDashboard({
   }, [queue, jumpingTrackId]);
 
   const handleTrackSelect = useCallback((item: typeof queue[0]) => {
-    if (!isHost) return;
     setJumpingTrackId(item.id);
-    getSocket().emit("playback:jumpTo", { roomId, trackId: item.id });
+    if (onJumpToTrack) {
+      onJumpToTrack(item.id);
+    } else {
+      getSocket().emit("playback:jumpTo", { roomId, trackId: item.id });
+    }
     // Safety timeout — clear loading state if server never responds
     setTimeout(() => setJumpingTrackId(null), 8000);
-  }, [isHost, roomId]);
+  }, [onJumpToTrack, roomId]);
 
   const handleTogglePrivate = useCallback(() => {
     if (onTogglePrivate) {
@@ -359,14 +379,27 @@ export function RoomDashboard({
   }, [roomId, isPrivate, onTogglePrivate]);
 
   const toggleShuffle = useCallback(() => {
-    getSocket().emit("room:toggleShuffle", { roomId, shuffle: !snapshot?.shuffle });
-  }, [roomId, snapshot?.shuffle]);
+    if (onToggleShuffle) onToggleShuffle();
+    else getSocket().emit("room:toggleShuffle", { roomId, shuffle: !snapshot?.shuffle });
+  }, [onToggleShuffle, roomId, snapshot?.shuffle]);
 
   const toggleRepeat = useCallback(() => {
+    if (onToggleRepeat) {
+      onToggleRepeat();
+      return;
+    }
     const current = snapshot?.repeatMode ?? "off";
     const next = current === "off" ? "all" : current === "all" ? "track" : "off";
     getSocket().emit("room:toggleRepeat", { roomId, repeatMode: next });
-  }, [roomId, snapshot?.repeatMode]);
+  }, [onToggleRepeat, roomId, snapshot?.repeatMode]);
+
+  const toggleAutoplay = useCallback(() => {
+    if (onToggleAutoplay) {
+      onToggleAutoplay();
+      return;
+    }
+    getSocket().emit("room:toggleAutoplay", { roomId, autoplay: !(snapshot?.autoplay ?? true) });
+  }, [onToggleAutoplay, roomId, snapshot?.autoplay]);
 
   return (
     <div
@@ -461,7 +494,7 @@ export function RoomDashboard({
 
           <div className="flex-1 min-h-0 flex flex-col">
               {desktopRightTab === "connection" ? (
-              <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} onTogglePrivate={handleTogglePrivate} onShowQR={() => setShowQR(true)} onScanQR={() => setShowScanner(true)} />
+              <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} localOnlyMode={localOnlyMode} onToggleLocalOnlyMode={onSetLocalOnlyMode} onTogglePrivate={handleTogglePrivate} onShowQR={() => setShowQR(true)} onScanQR={() => setShowScanner(true)} />
             ) : desktopRightTab === "devices" ? (
               <DevicesPane
                 participants={participants}
@@ -472,6 +505,10 @@ export function RoomDashboard({
                 isPlaying={isPlaying}
                 deviceSyncProgress={deviceSyncProgress}
                 onVolumeChange={onSetParticipantVolume}
+                playOnThisDevice={playOnThisDevice}
+                onTogglePlayOnThisDevice={onSetPlayOnThisDevice}
+                localOnlyMode={localOnlyMode}
+                onToggleLocalOnlyMode={onSetLocalOnlyMode}
               />
             ) : desktopRightTab === "queue" ? (
               <RoomQueue
@@ -481,11 +518,18 @@ export function RoomDashboard({
                 isPlaying={audio.isPlaying}
                 onTrackSelect={handleTrackSelect}
                 onAddSong={onAddSong}
-                onRemoveTrack={id => roomsApi.removeFromQueue(roomId, id).catch(console.error)}
+                onRemoveTrack={id => onRemoveTrack ? onRemoveTrack(id) : roomsApi.removeFromQueue(roomId, id).catch(console.error)}
                 shuffle={snapshot?.shuffle ?? false}
                 repeatMode={snapshot?.repeatMode ?? "off"}
+                autoplay={snapshot?.autoplay ?? true}
                 onToggleShuffle={toggleShuffle}
                 onToggleRepeat={toggleRepeat}
+                onToggleAutoplay={toggleAutoplay}
+                localOnlyMode={localOnlyMode}
+                onEnqueueLocalTrack={onEnqueueLocalTrack}
+                onReorderLocalQueue={onReorderLocalQueue}
+                onClearLocalQueue={onClearLocalQueue}
+                onResetRoom={onResetRoom}
                 jumpingTrackId={jumpingTrackId}
               />
             ) : (
@@ -690,6 +734,10 @@ export function RoomDashboard({
                   isPlaying={isPlaying}
                   deviceSyncProgress={deviceSyncProgress}
                   onVolumeChange={onSetParticipantVolume}
+                  playOnThisDevice={playOnThisDevice}
+                  onTogglePlayOnThisDevice={onSetPlayOnThisDevice}
+                  localOnlyMode={localOnlyMode}
+                  onToggleLocalOnlyMode={onSetLocalOnlyMode}
                 />
               </GlassCard>
             </motion.div>
@@ -705,17 +753,24 @@ export function RoomDashboard({
                   isPlaying={audio.isPlaying}
                   onTrackSelect={handleTrackSelect}
                   onAddSong={onAddSong}
-                  onRemoveTrack={id => roomsApi.removeFromQueue(roomId, id).catch(console.error)}
+                  onRemoveTrack={id => onRemoveTrack ? onRemoveTrack(id) : roomsApi.removeFromQueue(roomId, id).catch(console.error)}
                   shuffle={snapshot?.shuffle ?? false}
                   repeatMode={snapshot?.repeatMode ?? "off"}
+                  autoplay={snapshot?.autoplay ?? true}
                   onToggleShuffle={toggleShuffle}
                   onToggleRepeat={toggleRepeat}
+                  onToggleAutoplay={toggleAutoplay}
+                  localOnlyMode={localOnlyMode}
+                  onEnqueueLocalTrack={onEnqueueLocalTrack}
+                  onReorderLocalQueue={onReorderLocalQueue}
+                  onClearLocalQueue={onClearLocalQueue}
+                  onResetRoom={onResetRoom}
                   jumpingTrackId={jumpingTrackId}
                 />
               </GlassCard>
             </motion.div>
           )}
-          {mobileTab === "connection" && <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} onTogglePrivate={handleTogglePrivate} onShowQR={() => setShowQR(true)} onScanQR={() => setShowScanner(true)} />}
+          {mobileTab === "connection" && <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} localOnlyMode={localOnlyMode} onToggleLocalOnlyMode={onSetLocalOnlyMode} onTogglePrivate={handleTogglePrivate} onShowQR={() => setShowQR(true)} onScanQR={() => setShowScanner(true)} />}
 
           {mobileTab === "chat" && (
             <motion.div key="chat" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}

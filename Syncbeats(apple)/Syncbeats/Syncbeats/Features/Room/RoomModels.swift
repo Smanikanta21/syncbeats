@@ -10,6 +10,7 @@ struct RoomTrack: Decodable, Identifiable, Equatable {
     let durationSec: Double?
     let isCurrent: Bool?
     let queueIndex: Int?
+    var playedAt: Double? = nil
 
     var artworkRequest: AlbumArtworkRequest {
         let embedded = URLComponents(string: trackUrl)?.queryItems?.first(where: { $0.name == "thumb" })?.value
@@ -55,6 +56,7 @@ struct RoomParticipant: Decodable, Identifiable {
     var outputDeviceType: String? = nil
     var volume: Double? = nil
     var audioOutputs: [RoomAudioOutput]? = nil
+    var isMuted: Bool? = nil
     var id: String { socketId }
     var deviceSymbol: String {
         let type = outputDeviceType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -99,6 +101,7 @@ struct RoomSnapshot: Decodable {
     let timestamp: Double
     let participants: [RoomParticipant]
     let queue: [RoomTrack]
+    var queueVersion: Int? = nil
     let isPlaying: Bool?
     let pendingPlay: Bool?
     var playbackInstanceId: String? = nil
@@ -109,6 +112,16 @@ struct RoomSnapshot: Decodable {
     var scheduledStartEpoch: Double? = nil
     let shuffle: Bool
     let repeatMode: String
+}
+
+struct RoomQueueUpdate: Decodable {
+    let roomId: String
+    let roomInstanceId: String?
+    let queue: [RoomTrack]
+    let queueVersion: Int?
+    let shuffle: Bool?
+    let repeatMode: String?
+    var autoplay: Bool? = nil
 }
 
 struct RoomSearchResult: Decodable, Identifiable {
@@ -151,6 +164,8 @@ struct ListeningHistory: Decodable {
             return RoomSearchResult(url: "https://www.youtube.com/watch?v=\(youtubeId)", title: title, thumbnail: thumbnail, uploaderName: artist, duration: nil)
         }
     }
+    struct Search: Decodable { let query: String }
+    let searches: [Search]?
     let listens: [Listen]
 }
 

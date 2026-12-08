@@ -14,7 +14,7 @@ nonisolated struct CoverColor: Sendable, Equatable {
 }
 
 nonisolated enum CoverPalette {
-    static let fallback = [CoverColor(red: 0.24, green: 0.29, blue: 0.27), CoverColor(red: 0.38, green: 0.33, blue: 0.25), CoverColor(red: 0.19, green: 0.23, blue: 0.24)]
+    static let fallback = [CoverColor(red: 0.22, green: 0.25, blue: 0.29), CoverColor(red: 0.27, green: 0.25, blue: 0.31), CoverColor(red: 0.16, green: 0.18, blue: 0.20)]
     /// Downsample in sRGB, then cluster the actual cover rather than choosing brand colors.
     static func extract(_ image: CGImage) -> [CoverColor] {
         let side = 40
@@ -123,7 +123,7 @@ struct AlbumAmbientBackground: View {
             let t = reduceMotion ? 0 : elapsed
             Canvas { context, size in
                 let tones = colors.isEmpty ? CoverPalette.fallback : colors
-                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(light ? Color(white: 0.92) : Color(white: 0.07)))
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(light ? Color(white: 0.92) : Color(hex: 0x0E0F0F)))
                 context.drawLayer { layer in
                     layer.addFilter(.blur(radius: min(size.width, size.height) * 0.095))
                     for index in 0..<5 {
@@ -144,144 +144,63 @@ struct AlbumAmbientBackground: View {
 }
 
 #if os(macOS)
+final class FullScreenPlayerWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
 @MainActor final class FullScreenPlayerController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
-    private weak var sourceWindow: NSWindow?
-    private var pendingPlayer: (room: RoomSession, light: Bool)?
-    private var sourceFullScreenTask: Task<Void, Never>?
-    private var transitioning = false
-    private var closeRequested = false
+    private weak var owner: NSWindow?
+    private var previousOptions: NSApplication.PresentationOptions = []
+
+    static func playerPresentationOptions(from options: NSApplication.PresentationOptions) -> NSApplication.PresentationOptions {
+        options.subtracting([.autoHideMenuBar, .autoHideDock]).union([.hideMenuBar, .hideDock])
+    }
 
     func show(room: RoomSession, light: Bool) {
         if let window { window.makeKeyAndOrderFront(nil); return }
-        guard pendingPlayer == nil else { return }
-        let sourceWindow = NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain }
-        self.sourceWindow = sourceWindow
-        guard let sourceWindow, !sourceWindow.styleMask.contains(.fullScreen) else {
-            openPlayer(room: room, light: light)
-            return
-        }
-
-        pendingPlayer = (room, light)
-        NotificationCenter.default.addObserver(self, selector: #selector(sourceDidEnterFullScreen(_:)),
-                                               name: NSWindow.didEnterFullScreenNotification, object: sourceWindow)
-        // AppKit only reports a failed entry to the window's delegate, which SwiftUI owns.
-        sourceFullScreenTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled else { return }
-            self?.cancelPendingOpen()
-        }
-        NSApp.activate()
-        sourceWindow.makeKeyAndOrderFront(nil)
-        sourceWindow.toggleFullScreen(nil)
-    }
-
-    @objc private func sourceDidEnterFullScreen(_ notification: Notification) {
-        sourceFullScreenTask?.cancel()
-        // Start the player's Space transition after AppKit finishes handling the main window's.
-        sourceFullScreenTask = Task { [weak self] in
-            guard !Task.isCancelled, let self, let pendingPlayer else { return }
-            cancelPendingOpen()
-            openPlayer(room: pendingPlayer.room, light: pendingPlayer.light)
-        }
-    }
-
-    private func cancelPendingOpen() {
-        guard pendingPlayer != nil else { return }
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didEnterFullScreenNotification, object: sourceWindow)
-        sourceFullScreenTask?.cancel()
-        sourceFullScreenTask = nil
-        pendingPlayer = nil
-    }
-
-    private func openPlayer(room: RoomSession, light: Bool) {
-        let screen = sourceWindow?.screen ?? NSScreen.main
-        let frame = sourceWindow?.frame ?? screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1100, height: 760)
-        // A primary, resizable window enters its own macOS full-screen Space.
-        // A borderless auxiliary window only covers the desktop.
-        let window = NSWindow(contentRect: frame,
-                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-                              backing: .buffered, defer: false, screen: screen)
-        window.title = "SyncBeats full-screen player"
-        window.identifier = NSUserInterfaceItemIdentifier("syncbeats.full-screen-player")
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.toolbar = nil
-        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            window.standardWindowButton(button)?.isHidden = true
-        }
-        window.isReleasedWhenClosed = false
-        window.isOpaque = true
-        window.backgroundColor = .black
-        window.hasShadow = false
-        window.tabbingMode = .disallowed
-        window.collectionBehavior = [.managed, .fullScreenPrimary]
-        window.delegate = self
-        window.contentView = NSHostingView(rootView: FullScreenRoomPlayer(room: room, onClose: { [weak self] in self?.close() })
+        owner = NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) }
+        guard let screen = owner?.screen ?? NSScreen.main else { return }
+        let player = FullScreenPlayerWindow(contentRect: screen.frame, styleMask: .borderless,
+                                           backing: .buffered, defer: false)
+        player.title = "SyncBeats — Now Playing"
+        player.identifier = NSUserInterfaceItemIdentifier("syncbeats.full-screen-player")
+        player.isRestorable = false
+        player.isReleasedWhenClosed = false
+        player.hasShadow = false
+        player.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        player.contentView = NSHostingView(rootView: FullScreenRoomPlayer(room: room, onClose: { [weak self] in self?.close() })
             .preferredColorScheme(light ? .light : .dark))
-        self.window = window
-        closeRequested = false
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
-        // AppKit may already put a newly shown window in full screen.
-        guard !transitioning, !window.styleMask.contains(.fullScreen) else { return }
-        transitioning = true
-        window.toggleFullScreen(nil)
-    }
-
-    func window(_ window: NSWindow,
-                willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions) -> NSApplication.PresentationOptions {
-        var options = proposedOptions
-        options.subtract([.hideMenuBar, .autoHideDock])
-        options.formUnion([.fullScreen, .hideDock, .autoHideToolbar])
-        return options
-    }
-
-    func windowWillEnterFullScreen(_ notification: Notification) { transitioning = true }
-    func windowDidEnterFullScreen(_ notification: Notification) {
-        transitioning = false
-        if closeRequested { close() }
-    }
-    func windowWillExitFullScreen(_ notification: Notification) { transitioning = true }
-    func windowDidExitFullScreen(_ notification: Notification) {
-        // Also return to the workspace when macOS's Exit Full Screen command is used.
-        transitioning = false
-        finishClosing()
-    }
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        transitioning = false
-        finishClosing()
-    }
-    func windowDidFailToExitFullScreen(_ window: NSWindow) {
-        transitioning = false
-        closeRequested = false
-    }
-
-    func close() {
-        cancelPendingOpen()
-        guard let window else { return }
-        closeRequested = true
-        // Let AppKit finish its animation before requesting the opposite transition.
-        guard !transitioning else { return }
-        if window.styleMask.contains(.fullScreen) {
-            transitioning = true
-            window.toggleFullScreen(nil)
-        } else {
-            finishClosing()
+        player.setFrame(screen.frame, display: false)
+        player.delegate = self
+        window = player
+        previousOptions = NSApp.presentationOptions
+        if let owner {
+            NotificationCenter.default.addObserver(self, selector: #selector(ownerClosing),
+                                                  name: NSWindow.willCloseNotification, object: owner)
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(ownerClosing),
+                                              name: NSApplication.willTerminateNotification, object: nil)
+        NSApp.presentationOptions = Self.playerPresentationOptions(from: previousOptions)
+        NSApp.activate()
+        player.makeKeyAndOrderFront(nil)
     }
-    func windowShouldClose(_ sender: NSWindow) -> Bool { close(); return false }
-    func windowWillClose(_ notification: Notification) { finishClosing() }
-    private func finishClosing() {
-        guard let window else { return }
-        self.window = nil
-        transitioning = false
-        closeRequested = false
-        window.delegate = nil
-        window.orderOut(nil)
-        window.close()
-        if let sourceWindow, sourceWindow.isVisible { sourceWindow.makeKeyAndOrderFront(nil) }
-        sourceWindow = nil
+
+    @objc private func ownerClosing() {
+        owner = nil
+        close()
+    }
+
+    func close() { window?.close() }
+
+    func windowWillClose(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self)
+        NSApp.presentationOptions = previousOptions
+        window = nil
+        if let owner, owner.isVisible { owner.makeKeyAndOrderFront(nil) }
+        owner = nil
     }
 }
 #endif

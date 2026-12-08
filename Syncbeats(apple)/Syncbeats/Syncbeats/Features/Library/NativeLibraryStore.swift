@@ -42,11 +42,22 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
     private(set) var loadingMore = false
     private(set) var lastUpdated: Date?
     private(set) var detailSongs: [NativeLibrarySong]?
-    private(set) var catalogTotal: Int?
+    var catalogTotal: Int? {
+        if !query.isEmpty { return searchTotal }
+        switch section {
+        case .songs, .home: return songsTotal
+        case .albums: return albumsTotal
+        case .artists: return artistsTotal
+        case .playlists: return nil
+        }
+    }
     private var remoteSongs: [NativeLibrarySong] = [] { didSet { invalidateDerived() } }
     private var remoteAlbums: [NativeLibraryGroup] = [] { didSet { invalidateDerived() } }
     private var remoteArtists: [NativeLibraryGroup] = [] { didSet { invalidateDerived() } }
     private var remoteSavedIDs: Set<String> = [] { didSet { invalidateDerived() } }
+    private var searchSongs: [NativeLibrarySong]? { didSet { invalidateDerived() } }
+    private var searchAlbums: [NativeLibraryGroup]? { didSet { invalidateDerived() } }
+    private var searchArtists: [NativeLibraryGroup]? { didSet { invalidateDerived() } }
     private var contentRevision: UInt = 0
     @ObservationIgnored private var cachedSongs: [NativeLibrarySong]?
     @ObservationIgnored private var cachedLocalSongs: [NativeLibrarySong]?
@@ -58,14 +69,45 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
         cachedSongs = nil; cachedLocalSongs = nil; cachedAlbums = nil; cachedArtists = nil; cachedSavedIDs = nil
     }
     private var indexCursor: String?
-    private var catalogCursor: String?
+    private var songsCursor: String?
+    private var albumsCursor: String?
+    private var artistsCursor: String?
+    private var searchCursor: String?
+    private var songsTotal: Int?
+    private var albumsTotal: Int?
+    private var artistsTotal: Int?
+    private var searchTotal: Int?
+    private var playlistsLoaded = false
+    private var songsLoaded = false
+    private var albumsLoaded = false
+    private var artistsLoaded = false
+    private var catalogCursor: String? {
+        if !query.isEmpty { return searchCursor }
+        switch section {
+        case .songs, .home: return songsCursor
+        case .albums: return albumsCursor
+        case .artists: return artistsCursor
+        case .playlists: return nil
+        }
+    }
     private var detailCursor: String?
-    var paginationCursor: String? { detailCursor ?? catalogCursor ?? indexCursor }
+    var paginationCursor: String? {
+        if detailPlaylist != nil || detailGroup != nil { return detailCursor }
+        return section == .playlists || section == .home ? indexCursor : catalogCursor
+    }
     private var section: NativeLibrarySection = .home
     private var query = ""
     private(set) var detailPlaylist: NativeLibraryPlaylist?
     private(set) var detailGroup: NativeLibraryGroup?
     private var revision = UUID()
+    private var cacheVersion = UUID()
+    private struct CachedDetail {
+        var songs: [NativeLibrarySong]
+        var cursor: String?
+        var playlist: NativeLibraryPlaylist?
+    }
+    @ObservationIgnored private var detailCache: [String: CachedDetail] = [:]
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
     var managementBusy: Bool { editing || loading || loadingMore || writing || !saving.isEmpty }
     var savedYoutubeIDs: Set<String> {
         _ = contentRevision
@@ -75,7 +117,7 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
     }
     var hasMorePlaylists: Bool { indexCursor != nil }
     var playlistPaginationCursor: String? { indexCursor }
-    var hasMore: Bool { detailPlaylist != nil || detailGroup != nil ? detailCursor != nil : section == .playlists || section == .home ? indexCursor != nil : catalogCursor != nil }
+    var hasMore: Bool { paginationCursor != nil }
     var error: String?
     var message: String?
     @ObservationIgnored private var credentials: RoomCredentials?
@@ -83,17 +125,21 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
     @ObservationIgnored private var diskReadFailed = false
     @ObservationIgnored private var refreshAgain = false
     @ObservationIgnored private var writing = false
+    @ObservationIgnored private let prefetchesAll: Bool
     @ObservationIgnored private let disk: any NativeLibraryPersisting
     @ObservationIgnored private let factory: (RoomCredentials) -> any NativeLibraryServing
 
-    init(disk: any NativeLibraryPersisting = NativeLibraryDisk(), factory: @escaping (RoomCredentials) -> any NativeLibraryServing = { NativeLibraryAPI(credentials: $0) }) {
-        self.disk = disk; self.factory = factory
+    init(disk: any NativeLibraryPersisting = NativeLibraryDisk(),
+         prefetchesAll: Bool = false,
+         factory: @escaping (RoomCredentials) -> any NativeLibraryServing = { NativeLibraryAPI(credentials: $0) }) {
+        self.disk = disk; self.prefetchesAll = prefetchesAll; self.factory = factory
     }
     var playlists: [NativeLibraryPlaylist] { remote + imported.playlists }
     var songs: [NativeLibrarySong] {
         _ = contentRevision
         if let cachedSongs { return cachedSongs }
-        let value = NativeLibraryCollection.songs(playlists: [], imported: remoteSongs + imported.songs + imported.playlists.flatMap(\.songs) + acknowledgedSaves)
+        let base = (!query.isEmpty ? searchSongs : nil) ?? remoteSongs
+        let value = NativeLibraryCollection.songs(playlists: [], imported: base + imported.songs + imported.playlists.flatMap(\.songs) + acknowledgedSaves)
         cachedSongs = value; return value
     }
     private var localSongs: [NativeLibrarySong] {
@@ -105,13 +151,15 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
     var albums: [NativeLibraryGroup] {
         _ = contentRevision
         if let cachedAlbums { return cachedAlbums }
-        let value = mergedGroups(remoteAlbums, local: NativeLibraryCollection.albums(localSongs))
+        let base = (!query.isEmpty ? searchAlbums : nil) ?? remoteAlbums
+        let value = mergedGroups(base, local: NativeLibraryCollection.albums(localSongs))
         cachedAlbums = value; return value
     }
     var artists: [NativeLibraryGroup] {
         _ = contentRevision
         if let cachedArtists { return cachedArtists }
-        let value = mergedGroups(remoteArtists, local: NativeLibraryCollection.artists(localSongs))
+        let base = (!query.isEmpty ? searchArtists : nil) ?? remoteArtists
+        let value = mergedGroups(base, local: NativeLibraryCollection.artists(localSongs))
         cachedArtists = value; return value
     }
     private func mergedGroups(_ remote: [NativeLibraryGroup], local: [NativeLibraryGroup]) -> [NativeLibraryGroup] {
@@ -133,8 +181,14 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
            incoming.baseURL == current.baseURL, incoming.token == current.token, incoming.deviceID == current.deviceID {
             credentials = incoming; return
         }
-        generation = UUID(); credentials = incoming
-        revision = UUID(); requiresServerUpdate = false; remoteSongs = []; remoteAlbums = []; remoteArtists = []; remoteSavedIDs = []; detailSongs = nil; detailPlaylist = nil; detailGroup = nil; lastUpdated = nil; loadingMore = false; indexCursor = nil; catalogCursor = nil; detailCursor = nil; catalogTotal = nil
+        generation = UUID(); credentials = incoming; cacheVersion = UUID()
+        prefetchTask?.cancel(); prefetchTask = nil
+        revision = UUID(); requiresServerUpdate = false; remoteSongs = []; remoteAlbums = []; remoteArtists = []; remoteSavedIDs = []; detailSongs = nil; detailPlaylist = nil; detailGroup = nil; lastUpdated = nil; loadingMore = false; indexCursor = nil; detailCursor = nil
+        songsCursor = nil; albumsCursor = nil; artistsCursor = nil; searchCursor = nil
+        songsTotal = nil; albumsTotal = nil; artistsTotal = nil; searchTotal = nil
+        searchSongs = nil; searchAlbums = nil; searchArtists = nil
+        playlistsLoaded = false; songsLoaded = false; albumsLoaded = false; artistsLoaded = false
+        detailCache.removeAll()
         remote = []; imported = .init(); acknowledgedSaves = []; error = nil; message = nil; loading = false; saving = []; matching = []; queuing = false; editing = false; importProgress = nil; diskReadFailed = false; refreshAgain = false; writing = false
         guard let key = accountKey else { return }
         let active = generation, disk = disk
@@ -150,6 +204,9 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
         await refresh()
     }
     func refresh(ifOlderThan age: TimeInterval = 0) async {
+        await performRefresh(ifOlderThan: age, skipIndexIfFresh: false)
+    }
+    private func performRefresh(ifOlderThan age: TimeInterval = 0, skipIndexIfFresh: Bool) async {
         guard let credentials else { return }
         if age > 0, let lastUpdated, Date().timeIntervalSince(lastUpdated) < age { return }
         if loading || loadingMore || editing { refreshAgain = true; return }
@@ -163,19 +220,27 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
         }
         do {
             let api = factory(credentials)
-            let index = try await api.indexPage(cursor: nil)
-            guard generation == active, revision == requested, !Task.isCancelled else { return }
-            let selectedPlaylist = remote.first { $0.id == detailPlaylist?.id }
-            remote = index.playlists
-            if let selectedPlaylist, !remote.contains(where: { $0.id == selectedPlaylist.id }) { remote.append(selectedPlaylist) }
-            indexCursor = index.nextCursor; requiresServerUpdate = index.requiresServerUpdate
-            if !index.requiresServerUpdate { remoteSavedIDs = index.savedYoutubeIDs }
-            acknowledgedSaves = acknowledgedSaves.filter { !($0.youtubeID.map(remoteSavedIDs.contains) ?? false) }
-            if remoteSongs.isEmpty { remoteSongs = index.playlists.flatMap(\.songs) }
-            if currentSection != .home && currentSection != .playlists {
+            let indexFresh = skipIndexIfFresh && playlistsLoaded && error == nil && lastUpdated.map { Date().timeIntervalSince($0) < 120 } == true
+            if !indexFresh {
+                let index = try await api.indexPage(cursor: nil)
+                guard generation == active, revision == requested, !Task.isCancelled else { return }
+                let selectedPlaylist = remote.first { $0.id == detailPlaylist?.id }
+                remote = index.playlists
+                if let selectedPlaylist, !remote.contains(where: { $0.id == selectedPlaylist.id }) { remote.append(selectedPlaylist) }
+                indexCursor = index.nextCursor; requiresServerUpdate = index.requiresServerUpdate
+                playlistsLoaded = true
+                if !index.requiresServerUpdate { remoteSavedIDs = index.savedYoutubeIDs }
+                acknowledgedSaves = acknowledgedSaves.filter { !($0.youtubeID.map(remoteSavedIDs.contains) ?? false) }
+                if remoteSongs.isEmpty { remoteSongs = index.playlists.flatMap(\.songs) }
+            }
+            if currentSection == .home && !requiresServerUpdate {
+                let page = try await api.catalogPage(.songs, cursor: nil, query: "", filter: nil)
+                guard generation == active, revision == requested, !Task.isCancelled else { return }
+                apply(page, section: .songs, query: "", append: false)
+            } else if currentSection != .home && currentSection != .playlists {
                 let page = try await api.catalogPage(currentSection, cursor: nil, query: currentQuery, filter: nil)
                 guard generation == active, revision == requested, !Task.isCancelled else { return }
-                apply(page, section: currentSection, append: false)
+                apply(page, section: currentSection, query: currentQuery, append: false)
             }
             if let playlist = detailPlaylist, playlist.serverID != nil {
                 if let updated = remote.first(where: { $0.id == playlist.id }) { detailPlaylist = updated }
@@ -186,53 +251,128 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
                     metadata.songs = []; detailPlaylist = metadata
                     if let index = remote.firstIndex(where: { $0.id == metadata.id }) { remote[index] = metadata }
                 }
+                detailCache["playlist:" + playlist.id] = .init(songs: page.items, cursor: page.nextCursor, playlist: detailPlaylist)
             } else if let group = detailGroup, let filter = group.filter {
                 let page = try await api.catalogPage(.songs, cursor: nil, query: currentQuery, filter: filter)
                 guard generation == active, revision == requested else { return }
-                detailSongs = NativeLibraryCollection.songs(playlists: [], imported: localGroupSongs(group) + page.songs); detailCursor = page.nextCursor
+                let merged = NativeLibraryCollection.songs(playlists: [], imported: localGroupSongs(group) + page.songs)
+                detailSongs = merged; detailCursor = page.nextCursor
+                if currentQuery.isEmpty {
+                    detailCache["group:" + group.id] = .init(songs: merged, cursor: page.nextCursor, playlist: nil)
+                }
             }
             acknowledgedSaves.removeAll { $0.youtubeID.map { remoteSavedIDs.contains($0) } ?? false }
             lastUpdated = Date()
             if !diskReadFailed { error = nil }
+            startPrefetchIfNeeded(generation: active, cacheID: cacheVersion)
         } catch {
             guard generation == active, revision == requested, !Task.isCancelled else { return }
             if case AuthFailure.response(404, _) = error, let removed = detailPlaylist {
                 remote.removeAll { $0.id == removed.id }; detailPlaylist = nil; detailSongs = nil; detailCursor = nil
+                detailCache.removeValue(forKey: "playlist:" + removed.id)
                 self.error = "This playlist was deleted on another device."
             } else { self.error = error.localizedDescription }
         }
     }
-    private func apply(_ page: NativeLibraryCatalogPage, section: NativeLibrarySection, append: Bool) {
-        catalogCursor = page.nextCursor
-        catalogTotal = requiresServerUpdate ? nil : page.total
-        switch section {
-        case .songs: remoteSongs = append ? NativeLibraryCollection.songs(playlists: [], imported: remoteSongs + page.songs) : page.songs
-        case .albums: remoteAlbums = append ? remoteAlbums + page.groups : page.groups
-        case .artists: remoteArtists = append ? remoteArtists + page.groups : page.groups
+    private func apply(_ page: NativeLibraryCatalogPage, section target: NativeLibrarySection, query activeQuery: String, append: Bool) {
+        let total: Int? = requiresServerUpdate ? nil : page.total
+        if !activeQuery.isEmpty {
+            searchCursor = page.nextCursor
+            searchTotal = total
+            switch target {
+            case .songs: searchSongs = append ? NativeLibraryCollection.songs(playlists: [], imported: (searchSongs ?? []) + page.songs) : page.songs
+            case .albums: searchAlbums = append ? (searchAlbums ?? []) + page.groups : page.groups
+            case .artists: searchArtists = append ? (searchArtists ?? []) + page.groups : page.groups
+            default: break
+            }
+            return
+        }
+        switch target {
+        case .songs:
+            songsCursor = page.nextCursor; songsTotal = total; songsLoaded = true
+            remoteSongs = append ? NativeLibraryCollection.songs(playlists: [], imported: remoteSongs + page.songs) : page.songs
+        case .albums:
+            albumsCursor = page.nextCursor; albumsTotal = total; albumsLoaded = true
+            remoteAlbums = append ? remoteAlbums + page.groups : page.groups
+        case .artists:
+            artistsCursor = page.nextCursor; artistsTotal = total; artistsLoaded = true
+            remoteArtists = append ? remoteArtists + page.groups : page.groups
         default: break
         }
     }
+    private func isSectionCached(_ target: NativeLibrarySection) -> Bool {
+        switch target {
+        case .home: return playlistsLoaded
+        case .playlists: return playlistsLoaded
+        case .songs: return songsLoaded
+        case .albums: return albumsLoaded
+        case .artists: return artistsLoaded
+        }
+    }
+    private func invalidateCaches() {
+        cacheVersion = UUID()
+        prefetchTask?.cancel(); prefetchTask = nil
+        playlistsLoaded = false; songsLoaded = false; albumsLoaded = false; artistsLoaded = false
+        detailCache.removeAll()
+    }
     func open(_ target: NativeLibrarySection, query incomingQuery: String = "") async {
-        guard target != section || incomingQuery != query || lastUpdated == nil else { await refresh(ifOlderThan: 120); return }
-        section = target; query = incomingQuery; revision = UUID(); detailPlaylist = nil; detailGroup = nil; detailSongs = nil; detailCursor = nil; catalogTotal = nil
-        await refresh()
+        guard target != section || incomingQuery != query || lastUpdated == nil else {
+            if isSectionCached(target) && incomingQuery.isEmpty {
+                await refresh(ifOlderThan: 120)
+            }
+            return
+        }
+        let freshCache = lastUpdated.map { Date().timeIntervalSince($0) < 120 } == true && error == nil
+        section = target; query = incomingQuery; revision = UUID(); detailPlaylist = nil; detailGroup = nil; detailSongs = nil; detailCursor = nil
+        if incomingQuery.isEmpty {
+            searchSongs = nil; searchAlbums = nil; searchArtists = nil; searchCursor = nil; searchTotal = nil
+            if freshCache && isSectionCached(target) { return }
+        } else {
+            searchSongs = nil; searchAlbums = nil; searchArtists = nil; searchCursor = nil; searchTotal = nil
+        }
+        await performRefresh(skipIndexIfFresh: true)
     }
     func openDetail(_ playlist: NativeLibraryPlaylist) async {
-        detailGroup = nil; detailPlaylist = playlist; detailSongs = playlist.serverID == nil ? playlist.songs : nil; detailCursor = nil; revision = UUID()
-        if playlist.serverID != nil { await refresh() }
+        detailGroup = nil; detailPlaylist = playlist; revision = UUID()
+        if playlist.serverID == nil {
+            detailSongs = playlist.songs; detailCursor = nil
+            return
+        }
+        if let cached = detailCache["playlist:" + playlist.id], error == nil,
+           lastUpdated.map({ Date().timeIntervalSince($0) < 120 }) == true {
+            detailSongs = cached.songs; detailCursor = cached.cursor
+            if let metadata = cached.playlist { detailPlaylist = metadata }
+            return
+        }
+        detailSongs = nil; detailCursor = nil
+        await refresh()
     }
     func openDetail(_ group: NativeLibraryGroup) async {
-        detailPlaylist = nil; detailGroup = group; detailSongs = group.filter == nil ? group.songs : nil; detailCursor = nil; revision = UUID()
-        if group.filter != nil { await refresh() }
+        detailPlaylist = nil; detailGroup = group; revision = UUID()
+        if group.filter == nil {
+            detailSongs = group.songs; detailCursor = nil
+            return
+        }
+        if query.isEmpty, let cached = detailCache["group:" + group.id], error == nil,
+           lastUpdated.map({ Date().timeIntervalSince($0) < 120 }) == true {
+            detailSongs = cached.songs; detailCursor = cached.cursor
+            return
+        }
+        detailSongs = nil; detailCursor = nil
+        await refresh()
     }
     func closeDetail() { detailPlaylist = nil; detailGroup = nil; detailSongs = nil; detailCursor = nil; revision = UUID() }
     private func localGroupSongs(_ group: NativeLibraryGroup) -> [NativeLibrarySong] {
         (group.filter?.album != nil ? NativeLibraryCollection.albums(localSongs) : NativeLibraryCollection.artists(localSongs)).first { $0.id == group.id }?.songs ?? []
     }
-    func invalidate() async { revision = UUID(); await refresh() }
+    func invalidate() async {
+        revision = UUID()
+        invalidateCaches()
+        await refresh()
+    }
     func loadMore() async {
         guard let credentials, hasMore, !managementBusy else { return }
-        let active = generation, requested = revision
+        let active = generation, requested = revision, activeSection = section, activeQuery = query
         loadingMore = true
         error = nil
         defer {
@@ -244,19 +384,25 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
                 let page = try await api.trackPage(playlist, cursor: cursor)
                 guard generation == active, revision == requested else { return }
                 // Playlist order and repeated entries remain intact.
-                detailSongs = (detailSongs ?? []) + page.items; detailCursor = page.nextCursor
+                let combined = (detailSongs ?? []) + page.items
+                detailSongs = combined; detailCursor = page.nextCursor
+                detailCache["playlist:" + playlist.id] = .init(songs: combined, cursor: page.nextCursor, playlist: detailPlaylist)
             } else if let group = detailGroup, let filter = group.filter, let cursor = detailCursor {
-                let page = try await api.catalogPage(.songs, cursor: cursor, query: query, filter: filter)
+                let page = try await api.catalogPage(.songs, cursor: cursor, query: activeQuery, filter: filter)
                 guard generation == active, revision == requested else { return }
-                detailSongs = NativeLibraryCollection.songs(playlists: [], imported: (detailSongs ?? []) + page.songs); detailCursor = page.nextCursor
-            } else if section == .playlists || section == .home {
+                let combined = NativeLibraryCollection.songs(playlists: [], imported: (detailSongs ?? []) + page.songs)
+                detailSongs = combined; detailCursor = page.nextCursor
+                if activeQuery.isEmpty {
+                    detailCache["group:" + group.id] = .init(songs: combined, cursor: page.nextCursor, playlist: nil)
+                }
+            } else if activeSection == .playlists || activeSection == .home {
                 let page = try await api.indexPage(cursor: indexCursor)
                 guard generation == active, revision == requested else { return }
                 let existing = Set(remote.map(\.id)); remote += page.playlists.filter { !existing.contains($0.id) }; indexCursor = page.nextCursor
             } else {
-                let page = try await api.catalogPage(section, cursor: catalogCursor, query: query, filter: nil)
+                let page = try await api.catalogPage(activeSection, cursor: catalogCursor, query: activeQuery, filter: nil)
                 guard generation == active, revision == requested else { return }
-                apply(page, section: section, append: true)
+                apply(page, section: activeSection, query: activeQuery, append: true)
             }
         } catch { if generation == active { self.error = error.localizedDescription } }
     }
@@ -288,7 +434,7 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
             acknowledgedSaves.append(.init(id: "saved:" + video, title: result.title, artist: result.uploaderName ?? "", album: nil,
                 artwork: result.albumArt, thumbnail: result.thumbnail, duration: result.duration, youtubeID: video, source: "SYNCBEATS"))
             message = "Saved to Liked Songs"
-            await refresh()
+            await invalidate()
         } catch { if generation == active { self.error = error.localizedDescription } }
     }
     @discardableResult func importSelection(songs: [NativeLibrarySong], playlists: [NativeLibraryPlaylist]) async throws -> Int {
@@ -350,6 +496,7 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
             cleanupFailed = true
         }
         message = "Saved Apple Music to your account" + (cleanupFailed ? " · older local copies could not be cleared" : "")
+        invalidateCaches()
         refreshAgain = true
         return added
     }
@@ -402,6 +549,7 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
         }
         message = "Playlist renamed"
         if (playlist.serverID != nil) { await invalidate() }
+        else { invalidateCaches() }
     }
     func addSongs(_ selected: [NativeLibrarySong], to playlist: NativeLibraryPlaylist) async throws {
         guard let current = playlists.first(where: { $0.id == playlist.id }) else { throw AuthFailure.cancelled }
@@ -423,6 +571,7 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
             try await persistEdit(updated, generation: active)
         }
         message = "Songs added to " + playlist.name
+        invalidateCaches()
     }
     func delete(_ playlist: NativeLibraryPlaylist, songs disposition: NativePlaylistSongDisposition) async throws {
         guard playlist.canManage else { throw AuthFailure.invalidInput("Liked Songs is your Library collection.") }
@@ -448,12 +597,12 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
             }
             try await persistEdit(updated, generation: active)
         }
+        invalidateCaches()
         message = disposition == .keep ? "Playlist deleted · songs kept in Library" : "Playlist deleted · songs in other playlists kept"
     }
     func acceptMatch(_ candidate: NativeLibrarySong) async throws {
         guard !editing else { throw AuthFailure.invalidInput("Wait for the current Library update to finish.") }
         guard let key = accountKey, candidate.result != nil else { throw AuthFailure.invalidResponse }
-        guard songs.contains(where: { $0.id == candidate.id }) else { throw AuthFailure.cancelled }
         let isLocalImport = imported.songs.contains { $0.id == candidate.id }
             || imported.playlists.contains { $0.songs.contains { $0.id == candidate.id } }
         if candidate.source == "APPLE_MUSIC", isLocalImport {
@@ -472,9 +621,15 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
             imported = updated
         } else {
             remoteSongs = remoteSongs.map { $0.id == candidate.id ? candidate : $0 }
+            searchSongs = searchSongs?.map { $0.id == candidate.id ? candidate : $0 }
             detailSongs = detailSongs?.map { $0.id == candidate.id ? candidate : $0 }
             remote = remote.map { playlist in
                 var copy = playlist; copy.songs = copy.songs.map { $0.id == candidate.id ? candidate : $0 }; return copy
+            }
+            detailCache = detailCache.mapValues { entry in
+                var updated = entry
+                updated.songs = entry.songs.map { $0.id == candidate.id ? candidate : $0 }
+                return updated
             }
         }
     }
@@ -485,6 +640,107 @@ nonisolated struct NativeLibraryDisk: NativeLibraryPersisting {
         try await acceptMatch(candidate)
         return candidate
     }
+    func ensureAllSongsLoaded() async {
+        guard let credentials, !requiresServerUpdate, songsCursor != nil else { return }
+        let active = generation, currentCache = cacheVersion
+        let api = factory(credentials)
+        var seen = Set<String>()
+        while let cursor = songsCursor, generation == active, cacheVersion == currentCache, !Task.isCancelled {
+            guard seen.insert(cursor).inserted else { return }
+            while loading || loadingMore || editing {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard generation == active, cacheVersion == currentCache, !Task.isCancelled else { return }
+            }
+            guard let nextCursor = songsCursor else { return }
+            guard let page = try? await api.catalogPage(.songs, cursor: nextCursor, query: "", filter: nil) else { return }
+            guard generation == active, cacheVersion == currentCache, !Task.isCancelled else { return }
+            songsCursor = page.nextCursor; songsTotal = page.total; songsLoaded = true
+            remoteSongs = NativeLibraryCollection.songs(playlists: [], imported: remoteSongs + page.songs)
+        }
+    }
+    private func startPrefetchIfNeeded(generation active: UUID, cacheID: UUID) {
+        guard prefetchesAll, !requiresServerUpdate, credentials != nil, prefetchTask == nil else { return }
+        prefetchTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runBackgroundPrefetch(generation: active, cacheID: cacheID)
+        }
+    }
+    private func runBackgroundPrefetch(generation active: UUID, cacheID: UUID) async {
+        defer { if generation == active && cacheVersion == cacheID { prefetchTask = nil } }
+        guard let credentials else { return }
+        let api = factory(credentials)
+        func stillValid() -> Bool { generation == active && cacheVersion == cacheID && !requiresServerUpdate && !Task.isCancelled }
+        func waitIfBusy() async -> Bool {
+            while loading || loadingMore || editing {
+                try? await Task.sleep(for: .milliseconds(80))
+                if !stillValid() { return false }
+            }
+            return stillValid()
+        }
+        var seenIndex = Set<String>()
+        while let cursor = indexCursor, await waitIfBusy(), seenIndex.insert(cursor).inserted {
+            guard let page = try? await api.indexPage(cursor: cursor) else { return }
+            guard stillValid() else { return }
+            let existing = Set(remote.map(\.id))
+            remote += page.playlists.filter { !existing.contains($0.id) }
+            indexCursor = page.nextCursor
+            if !page.requiresServerUpdate { remoteSavedIDs.formUnion(page.savedYoutubeIDs) }
+        }
+        var seenSongs = Set<String>()
+        while let cursor = songsCursor, await waitIfBusy(), seenSongs.insert(cursor).inserted {
+            guard let page = try? await api.catalogPage(.songs, cursor: cursor, query: "", filter: nil) else { return }
+            guard stillValid() else { return }
+            songsCursor = page.nextCursor; songsTotal = page.total; songsLoaded = true
+            remoteSongs = NativeLibraryCollection.songs(playlists: [], imported: remoteSongs + page.songs)
+        }
+        for target in [NativeLibrarySection.albums, .artists] {
+            guard await waitIfBusy() else { return }
+            let alreadyLoaded = target == .albums ? albumsLoaded : artistsLoaded
+            if !alreadyLoaded {
+                guard let page = try? await api.catalogPage(target, cursor: nil, query: "", filter: nil) else { return }
+                guard stillValid() else { return }
+                apply(page, section: target, query: "", append: false)
+            }
+            var seenGroup = Set<String>()
+            while let cursor = (target == .albums ? albumsCursor : artistsCursor),
+                  await waitIfBusy(), seenGroup.insert(cursor).inserted {
+                guard let page = try? await api.catalogPage(target, cursor: cursor, query: "", filter: nil) else { return }
+                guard stillValid() else { return }
+                apply(page, section: target, query: "", append: true)
+            }
+        }
+    }
+    func collectionForPlayback(query: String, sort: NativeLibrarySongSort = .titleAscending) async throws -> [NativeLibrarySong] {
+        guard let credentials else { throw AuthFailure.cancelled }
+        if query.isEmpty && songsLoaded && songsCursor == nil && !requiresServerUpdate {
+            return NativeLibraryCollection.sorted(songs, by: sort)
+        }
+        let active = generation
+        let api = factory(credentials)
+        var values = localSongs.filter { song in
+            query.isEmpty || [song.title, song.artist, song.album ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+        var cursor: String?
+        var needsFetch = true
+        if query.isEmpty && songsLoaded && !requiresServerUpdate {
+            values.append(contentsOf: remoteSongs)
+            cursor = songsCursor
+            needsFetch = cursor != nil
+        }
+        var seen = Set<String>()
+        while needsFetch || cursor != nil {
+            needsFetch = false
+            let page = try await api.catalogPage(.songs, cursor: cursor, query: query, filter: nil)
+            guard generation == active, !Task.isCancelled else { throw CancellationError() }
+            values.append(contentsOf: page.songs)
+            cursor = page.nextCursor
+            if let cursor {
+                if !seen.insert(cursor).inserted { throw AuthFailure.invalidResponse }
+            } else { break }
+        }
+        return NativeLibraryCollection.sorted(NativeLibraryCollection.songs(playlists: [], imported: values), by: sort)
+    }
+
     func pickerPage(query: String, cursor: String?) async throws -> NativeLibraryResultPage<NativeLibrarySong> {
         guard let credentials else { throw AuthFailure.cancelled }
         let active = generation

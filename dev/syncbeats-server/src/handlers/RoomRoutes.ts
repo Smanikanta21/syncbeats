@@ -472,8 +472,8 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
   // POST /rooms/:roomId/enqueue-youtube
   router.post('/:roomId/enqueue-youtube', requireAuth, enqueueLimiter, loadRoom, async (req: Request, res: Response): Promise<void> => {
     try {
-      const { youtubeUrl, title: customTitle, durationSec: suppliedDuration, artist: suppliedArtist, thumbnail: suppliedThumbnail, metadataSource } = req.body as {
-        youtubeUrl?: string; title?: string; durationSec?: unknown; artist?: string; thumbnail?: string; metadataSource?: 'library';
+      const { youtubeUrl, title: customTitle, durationSec: suppliedDuration, artist: suppliedArtist, thumbnail: suppliedThumbnail, metadataSource, mode } = req.body as {
+        youtubeUrl?: string; title?: string; durationSec?: unknown; artist?: string; thumbnail?: string; metadataSource?: 'library'; mode?: 'end' | 'next';
       };
       const durationSec = trackDuration(suppliedDuration);
 
@@ -533,6 +533,7 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
       }
 
       const room = liveRoom(roomManager, req);
+      const insertMode = mode === 'next' ? 'next' : 'end';
       const { added, first } = room.addTracks([{
         trackUrl:  withMeta(`youtube:${videoId}`, cover || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`),
         title:     cleanTitle,
@@ -541,7 +542,7 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
         thumbnail: cover,
         metadataSource,
         fileName:  `youtube_${videoId}.yt`,
-      }], req.user!.sub);
+      }], req.user!.sub, insertMode);
 
       // `first` is the existing item when this is a duplicate, so the client's
       // follow-up "play now" jump still lands on the right track.
@@ -578,7 +579,7 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
   router.post('/:roomId/enqueue-playlist', requireAuth, enqueueLimiter, loadRoom, async (req: Request, res: Response): Promise<void> => {
     const roomId = req.params['roomId'] as string;
     try {
-      const { playlistId, tracks: clientTracks } = req.body as { playlistId?: string; tracks?: any[] };
+      const { playlistId, tracks: clientTracks, mode } = req.body as { playlistId?: string; tracks?: any[]; mode?: 'end' | 'next' };
       if (!playlistId && !Array.isArray(clientTracks)) {
         fail(res, 400, 'Choose a playlist to add.');
         return;
@@ -624,7 +625,8 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
       });
 
       const room = liveRoom(roomManager, req);
-      const { added, skipped, first } = room.addTracks(inputs, req.user!.sub);
+      const insertMode = mode === 'next' ? 'next' : 'end';
+      const { added, skipped, first } = room.addTracks(inputs, req.user!.sub, insertMode);
 
       // The client jumps to `first` right after this returns, so it has to be playable.
       // Only pay for the lookup when it's still a placeholder (a re-play of an already

@@ -1,5 +1,3 @@
-import { request } from './api';
-
 const storageKey = 'syncbeats:native-google';
 export const nativeGoogleStatePrefix = 'syncbeats-native:';
 export type NativeGoogleRequest = { state: string; nonce: string; challenge: string };
@@ -23,6 +21,12 @@ export function startNativeGoogle(flow: NativeGoogleRequest) {
 export function isNativeGoogleReturn(fragment: string): boolean {
   return (new URLSearchParams(fragment.replace(/^#/, '')).get('state') || '').startsWith(nativeGoogleStatePrefix);
 }
+export const redirectNativeGoogleReturn = `(() => {
+  if (location.pathname !== '/auth/native' &&
+      new URLSearchParams(location.hash.slice(1)).get('state')?.startsWith('${nativeGoogleStatePrefix}')) {
+    location.replace('/auth/native' + location.hash);
+  }
+})();`;
 export function nativeGooglePending(fragment: string, serialized: string | null, now = Date.now()): { flow: NativeGoogleRequest; credential: string } {
   const params = new URLSearchParams(fragment.replace(/^#/, ''));
   const pending: Pending | null = serialized ? JSON.parse(serialized) : null;
@@ -39,7 +43,7 @@ export function nativeGoogleCallback(state: string, code: string): string {
   if (!token(state) || !token(code)) throw new Error('Invalid Google sign-in response.');
   return 'syncbeats://google/callback?' + new URLSearchParams({ state, code }).toString();
 }
-export async function finishNativeGoogle() {
+export async function finishNativeGoogle(): Promise<string> {
   const fragment = window.location.hash;
   // Remove the Google credential before any network request or other auth handler runs.
   window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -51,13 +55,17 @@ export async function finishNativeGoogle() {
     const expected = pending && nativeGoogleRequest({ state: pending.state, nonce: pending.nonce, code_challenge: pending.challenge });
     if (expected && new URLSearchParams(fragment.replace(/^#/, '')).get('state') === nativeGoogleStatePrefix + expected.state) state = expected.state;
     const { flow, credential } = nativeGooglePending(fragment, saved); state = flow.state;
-    const result = await request<{ version: number; code: string }>('/auth/native/google', {
-      method: 'POST', body: JSON.stringify({ credential, codeChallenge: flow.challenge, nonce: flow.nonce }),
+    const response = await fetch('/api/auth/native/google', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credential, codeChallenge: flow.challenge, nonce: flow.nonce }),
     });
+    if (!response.ok) throw new Error('Could not finish Google sign-in.');
+    const result = await response.json();
     if (result.version !== 1) throw new Error('Update the SyncBeats sign-in server.');
-    window.location.replace(nativeGoogleCallback(state, result.code));
+    return nativeGoogleCallback(state, result.code);
   } catch {
-    if (state) window.location.replace('syncbeats://google/callback?' + new URLSearchParams({ state, error: 'sign_in_failed' }));
-    else window.location.replace('/auth/native?failed=1');
+    if (state) return 'syncbeats://google/callback?' + new URLSearchParams({ state, error: 'sign_in_failed' });
+    throw new Error('This sign-in expired. Return to SyncBeats and try again.');
   }
 }

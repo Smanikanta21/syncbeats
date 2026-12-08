@@ -135,4 +135,13 @@ struct AuthAPI {
         let response: RoomResponse = try await request("rooms/default", body: [:], token: token)
         return response.roomId
     }
+
+    func checkRoom(code: String, token: String) async throws {
+        struct Lookup: Decodable {
+            struct Room: Decodable { let id: String }
+            let db: Room
+        }
+        let result: Lookup = try await request("rooms/\(code)", method: "GET", token: token)
+        guard result.db.id == code else { throw AuthFailure.invalidResponse }
+    }
 }

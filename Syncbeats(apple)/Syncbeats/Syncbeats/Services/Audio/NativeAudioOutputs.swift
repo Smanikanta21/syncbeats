@@ -203,6 +203,15 @@ nonisolated final class MacAudioOutputs {
 
 #if os(iOS)
 nonisolated enum MobileAudioOutputs {
+    static func canTryDualRoute() -> Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            switch $0.portType {
+            case .headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE: true
+            default: false
+            }
+        }
+    }
+
     static func current() -> [LocalAudioOutput] {
         AVAudioSession.sharedInstance().currentRoute.outputs.map { port in
             let kind: RoomAudioOutput.Kind

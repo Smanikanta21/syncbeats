@@ -2,6 +2,16 @@ import Foundation
 
 /// Share downloads between next-track preparation and actual playback.
 actor NativeAudioPrefetch {
+    nonisolated static func isNetworkInterruption(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        switch error.code {
+        case .networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
     private struct Download {
         let id: UUID
         let task: Task<NativeAudioFile, Error>
@@ -46,10 +56,24 @@ actor NativeAudioPrefetch {
             if speculative && pending.count >= 2 { throw CancellationError() }
             let peerDownload = self.peerDownload
             let task = Task {
-                if let trackKey, let file = try await peerDownload?(trackKey) { return file }
+                if let trackKey {
+                    do {
+                        if let file = try await peerDownload?(trackKey) { return file }
+                    } catch {
+                        try Task.checkCancellation()
+                        await NativeDiagnostics.failure("Audio", "Read from nearby peer; using cloud", error: error)
+                    }
+                }
                 try Task.checkCancellation()
-                let (temporary, response) = try await NativeDiagnostics.download(for: request, using: http,
-                    operation: speculative ? "Next-track prefetch" : "Audio download")
+                let operation = speculative ? "Next-track prefetch" : "Audio download"
+                let result: (URL, URLResponse)
+                do {
+                    result = try await NativeDiagnostics.download(for: request, using: http, operation: operation)
+                } catch where Self.isNetworkInterruption(error) {
+                    try await Task.sleep(for: .seconds(1))
+                    result = try await NativeDiagnostics.download(for: request, using: http, operation: operation)
+                }
+                let (temporary, response) = result
                 defer { try? FileManager.default.removeItem(at: temporary) }
                 try Task.checkCancellation()
                 guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { throw AudioFailure.download }
