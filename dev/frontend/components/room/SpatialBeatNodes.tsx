@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useReducedMotion } from "framer-motion";
 import { useBeatEngine } from "../../context/BeatContext";
 import { useSettings } from "../../hooks/useSettings";
@@ -157,7 +157,7 @@ function BeatNode({ beatType, x, y, color, liquidMotion = true, index, moving, b
  * Normal and Auto reuse the app's music-reactive light layout. The GPU effect
  * replaces these nodes entirely, rather than keeping two animation loops alive.
  */
-export function SpatialBeatNodes({ suppressGradient = false, coverUrl }: { suppressGradient?: boolean; coverUrl?: string | null }) {
+export const SpatialBeatNodes = memo(function SpatialBeatNodes({ suppressGradient = false, coverUrl }: { suppressGradient?: boolean; coverUrl?: string | null }) {
   const { settings } = useSettings();
   const { mode } = useAmbientMode();
   const visible = usePageVisible();
@@ -227,14 +227,13 @@ export function SpatialBeatNodes({ suppressGradient = false, coverUrl }: { suppr
             ? "opacity-100"
             : "opacity-60"
         )}
-        // One shared blur pass blends the fields; each light stays unfiltered.
-        style={{ filter: 'blur(clamp(64px, 5vmax, 112px))', WebkitFilter: 'blur(clamp(64px, 5vmax, 112px))', viewTransitionName: 'none' }}
+        // Radial ellipses are already softly feathered; keep a lighter blur pass for smooth compositing on mobile GPUs.
+        style={{ filter: 'blur(clamp(20px, 2.5vmax, 48px))', WebkitFilter: 'blur(clamp(20px, 2.5vmax, 48px))', contain: 'strict', transform: 'translateZ(0)', viewTransitionName: 'none' }}
       >
       {activePreset.slice(0, Math.min(count, activePreset.length)).map((preset, idx) => {
         const node = nodes[idx];
         const savedColor = node?.color || (idx === 0 ? "#8b5cf6" : idx === 1 ? "#ec4899" : "#3b82f6");
-        const idleSlate = ["#94a3b8", "#64748b", "#a8b3c2"][idx % 3];
-        const color = palette?.[idx % 2] ?? (isPlaying ? savedColor : idleSlate);
+        const color = palette?.[idx % 2] ?? savedColor;
         const x = node?.x ?? preset.x;
         const y = node?.y ?? preset.y;
 
@@ -255,4 +254,4 @@ export function SpatialBeatNodes({ suppressGradient = false, coverUrl }: { suppr
       </div>}
     </>
   );
-}
+});

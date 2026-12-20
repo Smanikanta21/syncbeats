@@ -100,7 +100,7 @@ function GlassCard({ children, className = "", style }: { children: React.ReactN
       // Translucent, not opaque: the fluid field behind is the room's colour.
       // Depth comes from the shared glass tokens so light and dark themes both
       // get the right shadow instead of one hard-coded rgba(0,0,0,.15).
-      className={`rounded-3xl border border-foreground/10 backdrop-blur-2xl bg-foreground/5 ${className}`}
+      className={`rounded-3xl border border-foreground/10 backdrop-blur-md md:backdrop-blur-xl bg-foreground/5 ${className}`}
       style={{
         boxShadow: "inset 0 1px 1px rgba(255,255,255,0.12), var(--glass-shadow)",
         ...style,
@@ -441,11 +441,11 @@ export function RoomDashboard({
           ) : null}
 
           {/* Equalizer, Ambient Visualizer & Synced Lyrics Stage */}
-          <div className="shrink-0 rounded-2xl border border-foreground/10 bg-background/60 px-3 py-2 backdrop-blur-xl">
+          <div className="shrink-0 rounded-2xl border border-foreground/10 bg-background/60 px-3 py-2 backdrop-blur-md md:backdrop-blur-xl">
             <AmbientModeControl compact />
           </div>
           <GlassCard className="flex-1 min-h-0 p-4 flex flex-col" isPlaying={isPlaying}>
-            <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={audio.trackTitle} trackArtist={audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} isPlaying={audio.isPlaying} />
+            <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={currentQueueItem?.title || audio.trackTitle} trackArtist={currentQueueItem?.artist || audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} isPlaying={audio.isPlaying} getPosition={audio.getTruePosition} />
           </GlassCard>
 
           {/* Desktop Playback Controls */}
@@ -573,7 +573,7 @@ export function RoomDashboard({
       {/* ── Mobile Layout ─────────────────────────────────────────────────── */}
       <div className="flex md:hidden flex-col flex-1 min-h-0 pt-16 pb-2 px-2">
         {/* Mobile Header — Single Sleek Unified Bar */}
-        <div className="flex items-center justify-between gap-2 rounded-2xl border border-foreground/10 bg-background/60 px-2.5 py-2 mb-2 shrink-0 z-30 backdrop-blur-2xl">
+        <div className="flex items-center justify-between gap-2 rounded-2xl border border-foreground/10 bg-background/60 px-2.5 py-2 mb-2 shrink-0 z-30 backdrop-blur-md md:backdrop-blur-xl">
           {/* Left: Hamburger & Room Code */}
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -644,7 +644,7 @@ export function RoomDashboard({
 
           </div>
         </div>
-        <div className="mb-2 shrink-0 rounded-2xl border border-foreground/10 bg-background/60 px-3 py-2 backdrop-blur-xl">
+        <div className="mb-2 shrink-0 rounded-2xl border border-foreground/10 bg-background/60 px-3 py-2 backdrop-blur-md md:backdrop-blur-xl">
           <AmbientModeControl compact />
         </div>
         <AnimatePresence mode="wait">
@@ -741,7 +741,7 @@ export function RoomDashboard({
               </GlassCard>
               {/* Lyrics/EQ owns its scroll area and keeps the toolbar in view. */}
               <GlassCard className="w-full flex-1 min-h-0 p-3 sm:p-4 flex flex-col" isPlaying={isPlaying}>
-                <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={audio.trackTitle} trackArtist={audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} />
+                <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={currentQueueItem?.title || audio.trackTitle} trackArtist={currentQueueItem?.artist || audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} isPlaying={audio.isPlaying} getPosition={audio.getTruePosition} />
               </GlassCard>
             </motion.div>
           )}

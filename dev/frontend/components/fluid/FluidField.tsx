@@ -33,16 +33,17 @@ import { cn } from "../../lib/utils";
 import {
   QUALITY_FOR_TIER,
   createFluidSim,
-  hexToRgb01,
   nextLowerQuality,
   type FluidSim,
   type Quality,
 } from "./sim";
-import { advanceImmersiveMotion, immersivePhase, INITIAL_IMMERSIVE_MOTION, type MusicBands } from "./music";
-
-/** Neutral slate idle palette, shared visually with the landing atmosphere. */
-const IDLE_DYE: [number, number, number] = hexToRgb01("#94a3b8");
-const IDLE_FIELD: [number, number, number] = hexToRgb01("#64748b");
+import {
+  advanceImmersiveMotion,
+  immersivePhase,
+  INITIAL_IMMERSIVE_MOTION,
+  resolveFluidPalette,
+  type MusicBands,
+} from "./music";
 
 /** Below this measured frame rate, for SUSTAINED_MS, step down the ladder. */
 const TARGET_FPS = 30;
@@ -101,22 +102,29 @@ export function FluidField({
     mode === 'immersive' && visible && !reduced && !settings?.reducedMotion && QUALITY_FOR_TIER[tier] !== null;
   const palette = useAlbumPalette(coverUrl, wantSim);
 
+  const [initialA, initialB] = resolveFluidPalette(
+    palette,
+    settings.gradientSettings.nodes.map(node => node.color),
+  );
   // ── Dye palette ─────────────────────────────────────────────────────────────
   // Held in a ref so a new cover never re-renders the component; the RAF loop
   // just starts reading different numbers on its next frame.
   const inkRef = useRef<{ a: [number, number, number]; b: [number, number, number] }>({
-    a: [...IDLE_DYE],
-    b: [...IDLE_FIELD],
+    a: [...initialA],
+    b: [...initialB],
   });
   const wakeRef = useRef<(() => void) | null>(null);
   const inkTargetRef = useRef<{ a: [number, number, number]; b: [number, number, number] }>({
-    a: [...IDLE_DYE],
-    b: [...IDLE_FIELD],
+    a: [...initialA],
+    b: [...initialB],
   });
 
   useEffect(() => {
-    const colors = palette ?? settings.gradientSettings.nodes.map(node => node.color);
-    inkTargetRef.current = { a: hexToRgb01(colors[0] || '#94a3b8'), b: hexToRgb01(colors[1] || colors[0] || '#64748b') };
+    const [nextA, nextB] = resolveFluidPalette(
+      palette,
+      settings.gradientSettings.nodes.map(node => node.color),
+    );
+    inkTargetRef.current = { a: [...nextA], b: [...nextB] };
     wakeRef.current?.();
   }, [palette, settings.gradientSettings.nodes]);
 
@@ -179,6 +187,9 @@ export function FluidField({
     const dpr = () => Math.min(window.devicePixelRatio || 1, 1);
     const fit = () => sim?.resize(window.innerWidth, window.innerHeight, dpr());
     fit();
+    // Seed visible dye immediately so switching to Aggressive never opens on black.
+    sim.splat(0.3, 0.35, 22, 14, inkRef.current.a, 0.16);
+    sim.splat(0.72, 0.65, -22, -14, inkRef.current.b, 0.16);
 
     const onset = (band: number, strength: number) => {
       if (!sim || !playingRef.current || document.hidden) return;

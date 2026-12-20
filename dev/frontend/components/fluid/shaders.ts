@@ -296,10 +296,10 @@ export const DISPLAY = /* glsl */ `
   void main () {
     vec3 raw = max(texture2D(uTexture, vUv).rgb, vec3(0.0));
     vec3 c = raw / (1.0 + raw * 0.7);
-    float a = min(0.78, max(c.r, max(c.g, c.b)));
+    float a = min(0.88, max(c.r, max(c.g, c.b)) * 1.25);
 
     vec2 d = vUv - 0.5;
-    float vign = 1.0 - smoothstep(0.26, 0.72, length(d));
+    float vign = 1.0 - smoothstep(0.38, 0.95, length(d));
     vign = mix(1.0, vign, uVignette);
 
     gl_FragColor = vec4(c, a * uIntensity * vign);
@@ -366,9 +366,9 @@ export const MUSIC_INK = /* glsl */ `
     float density = max(source.r, max(source.g, source.b));
     vec3 tinted = color * density / max(0.15, max(color.r, max(color.g, color.b)));
     source = mix(source, tinted, 1.0 - exp(-uDt * 0.55));
-    float field = exp(-dot(p, p) * 1.55);
-    float feed = 0.38 + dot(uBands, vec3(0.7, 0.5, 0.12));
-    source += color * field * feed * uDt * uMotion * uIntensity;
+    float field = exp(-dot(p, p) * 0.65);
+    float feed = 0.85 + dot(uBands, vec3(1.1, 0.75, 0.3));
+    source += color * field * feed * uDt * uMotion * (0.55 + uIntensity * 0.45);
     gl_FragColor = vec4(source, 1.0);
   }
 `;

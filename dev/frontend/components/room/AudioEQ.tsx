@@ -58,6 +58,7 @@ interface AudioEQProps {
   currentTime?: number;
   duration?: number;
   isPlaying?: boolean;
+  getPosition?: () => number;
 }
 
 /* ─── Build logarithmic bin-to-bar mapping table ─────────────────────────
@@ -192,7 +193,7 @@ function catmullRom(pts: [number, number][], tension = 0.38): string {
   return d;
 }
 
-export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trackTitle, trackArtist, currentTime, duration, isPlaying = false }: AudioEQProps) {
+export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trackTitle, trackArtist, currentTime, duration, isPlaying = false, getPosition }: AudioEQProps) {
   const { settings } = useSettings();
   const pageVisible = usePageVisible();
   const { dataRef } = useVisualizer();
@@ -206,6 +207,7 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
   const rafRef      = useRef<number>(0);
   const smoothedRef = useRef<Float32Array>(new Float32Array(VIS_BARS).fill(0));
   const logMapRef   = useRef<Array<[number, number]> | null>(null);
+  const lastFftBinsRef = useRef<number>(0);
 
   const [svgSize, setSvgSize] = useState({ w: 600, h: 180 });
   const [dragging, setDragging] = useState<number | null>(null);
@@ -298,10 +300,11 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
       const playing = dataRef.current.isPlaying;
       const sm      = smoothedRef.current;
 
-      // Build log-bin map lazily
+      // Build log-bin map lazily (and rebuild if analyser FFT size changes)
       const fftBins = raw ? raw.length : 512;
-      if (!logMapRef.current || logMapRef.current.length !== VIS_BARS) {
+      if (!logMapRef.current || logMapRef.current.length !== VIS_BARS || lastFftBinsRef.current !== fftBins) {
         logMapRef.current = buildLogBinMap(VIS_BARS, fftBins, 48000);
+        lastFftBinsRef.current = fftBins;
       }
       const logMap = logMapRef.current;
 
@@ -604,6 +607,7 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
               currentTime={currentTime ?? 0}
               duration={duration}
               dataRef={dataRef}
+              getPosition={getPosition}
             />
           </motion.div>
         ) : (

@@ -1012,17 +1012,20 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   }, [isReady]);
 
   useEffect(() => {
-    let intervalId: any;
+    let intervalId: ReturnType<typeof setInterval> | undefined;
+    const syncTime = () => {
+      if (document.hidden || !audioCtxRef.current) return;
+      const elapsed = Math.max(0, audioCtxRef.current.currentTime - startTimeRef.current) * playbackRateRef.current;
+      setCurrentTime(pauseOffsetRef.current + elapsed);
+    };
     if (isPlaying) {
-      intervalId = setInterval(() => {
-        if (audioCtxRef.current) {
-          const elapsed = Math.max(0, audioCtxRef.current.currentTime - startTimeRef.current) * playbackRateRef.current;
-          setCurrentTime(pauseOffsetRef.current + elapsed);
-        }
-      }, 250);
+      // 2Hz React tick cuts full-app re-renders in half; lyrics & progress bars read getTruePosition() at 60fps.
+      intervalId = setInterval(syncTime, 500);
+      document.addEventListener("visibilitychange", syncTime);
     }
     return () => {
       if (intervalId) clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", syncTime);
     };
   }, [isPlaying]);
 
@@ -1197,21 +1200,22 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     };
   }, [play, pause, seek]);
 
-  // Update OS System Media Control Position State slider
+  // Update OS System Media Control Position State slider (once per whole second)
+  const mediaSessionSecond = Math.floor(Math.max(0, currentTime));
   useEffect(() => {
     if (typeof window === "undefined" || !("mediaSession" in navigator)) return;
     if (!("setPositionState" in navigator.mediaSession)) return;
 
-    if (duration > 0 && Number.isFinite(duration) && Number.isFinite(currentTime)) {
+    if (duration > 0 && Number.isFinite(duration) && Number.isFinite(mediaSessionSecond)) {
       try {
         navigator.mediaSession.setPositionState({
           duration: Math.max(0, duration),
           playbackRate: 1,
-          position: Math.min(Math.max(0, currentTime), duration),
+          position: Math.min(mediaSessionSecond, duration),
         });
       } catch (e) {}
     }
-  }, [currentTime, duration]);
+  }, [mediaSessionSecond, duration]);
 
   const setPlaybackRate = useCallback((rate: number) => {
     // 1. Commit elapsed time at the OLD rate so getTruePosition() doesn't retroactively distort past time

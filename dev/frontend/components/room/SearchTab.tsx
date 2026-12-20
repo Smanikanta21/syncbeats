@@ -412,10 +412,15 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
         setLoadingPlaylist(false);
       } else if (summary) {
         const detailGeneration = ++playlistGeneration.current;
-        const detail = await roomsApi.getPlaylist(selected);
-        if (detailGeneration === playlistGeneration.current && getAuthToken() === sessionToken) {
-          setSelectedPlaylistData({ ...summary, tracks: playlistTracksForView(detail.tracks || [], summary.thumbnail) });
-          setLoadingPlaylist(false);
+        try {
+          const detail = await roomsApi.getPlaylist(selected);
+          if (detailGeneration === playlistGeneration.current && getAuthToken() === sessionToken) {
+            setSelectedPlaylistData({ ...summary, tracks: playlistTracksForView(detail.tracks || [], summary.thumbnail) });
+          }
+        } finally {
+          if (detailGeneration === playlistGeneration.current && getAuthToken() === sessionToken) {
+            setLoadingPlaylist(false);
+          }
         }
       }
     } catch (error) {
@@ -692,16 +697,37 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
 
   const handlePlaylistClick = async (id: string) => {
     const sessionToken = getAuthToken();
+    setSpError(null);
+    if (id !== selectedPlaylistId) {
+      setSelectedPlaylistData(null);
+    }
     setSelectedPlaylistId(id);
     const generation = playlistGeneration.current;
     const playlist = mySpotifyPlaylists.find(p => p.id === id) || myYoutubePlaylists.find(p => p.id === id);
-    if (!playlist) return;
     setLoadingPlaylist(true);
     try {
-      const tracks = playlist.source === 'YOUTUBE'
-        ? await youtubeApi.getPlaylistItems(id)
-        : playlistTracksForView((await roomsApi.getPlaylist(id)).tracks || [], playlist.thumbnail);
-      if (generation === playlistGeneration.current && getAuthToken() === sessionToken) setSelectedPlaylistData({ ...playlist, tracks });
+      if (playlist?.source === 'YOUTUBE') {
+        const tracks = await youtubeApi.getPlaylistItems(id);
+        if (generation === playlistGeneration.current && getAuthToken() === sessionToken) {
+          setSelectedPlaylistData({ ...playlist, tracks });
+        }
+      } else {
+        const detail = await roomsApi.getPlaylist(id);
+        const resolved = detail?.playlist ?? detail;
+        const base = playlist ?? {
+          id: resolved?.id || id,
+          name: resolved?.name || 'Playlist',
+          title: resolved?.name || 'Playlist',
+          coverUrl: resolved?.coverUrl,
+          thumbnail: resolved?.coverUrl,
+          source: 'SYNCBEATS',
+          sourceType: resolved?.sourceType || (mode === 'spotify' ? 'SPOTIFY' : 'YOUTUBE'),
+        };
+        const tracks = playlistTracksForView(detail?.tracks || resolved?.tracks || [], base.thumbnail || base.coverUrl);
+        if (generation === playlistGeneration.current && getAuthToken() === sessionToken) {
+          setSelectedPlaylistData({ ...base, tracks });
+        }
+      }
     } catch {
       if (generation === playlistGeneration.current && getAuthToken() === sessionToken) setSpError('Failed to fetch playlist tracks.');
     } finally {
@@ -891,7 +917,7 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
   // NOTE: this previously ANDed in `mode === "search"`, but `mode` is only ever
   // "youtube" | "spotify" | null — so isCentered was permanently false and the
   // centered empty state never rendered.
-  const isCentered = !query.trim() && !isSearching && !loadingPlaylists && ytResults.length === 0 && spResults.length === 0 && dbResults.length === 0 && uploadQueue.length === 0 && displayedYoutubePlaylists.length === 0 && displayedSpotifyPlaylists.length === 0;
+  const isCentered = !query.trim() && !selectedPlaylistId && !isSearching && !loadingPlaylists && ytResults.length === 0 && spResults.length === 0 && dbResults.length === 0 && uploadQueue.length === 0 && displayedYoutubePlaylists.length === 0 && displayedSpotifyPlaylists.length === 0;
   const containerPadding = isSearchOnly ? "p-[2px]" : "px-5 sm:px-8 py-6";
 
   const getPlaceholder = () => {
@@ -1177,7 +1203,7 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
               <AppFeedback message={downloadError} severity="error" onDismiss={() => setDownloadError(null)} className="mb-2" />
             )}
 
-            {loadingPlaylists && !isSearching && !importing ? (
+            {loadingPlaylists && !selectedPlaylistId && !isSearching && !importing ? (
               <div className="flex items-center justify-center py-12">
                 <Loader2 className="w-6 h-6 animate-spin text-white/30" />
               </div>
@@ -1210,7 +1236,7 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
                 ))}
 
                 {/* Spotify Results */}
-                {spResults.map((r) => (
+                {!selectedPlaylistId && spResults.map((r) => (
                   <div key={r.id}
                     className="flex items-center gap-3 p-2 rounded-xl bg-white/5 border border-transparent hover:bg-white/10 transition-all duration-300 group shrink-0">
                     <img src={r.coverUrl || "/icon-192.png"} loading="eager" decoding="sync" className="w-14 h-14 object-cover rounded-lg bg-black/50 shrink-0" />
@@ -1387,7 +1413,7 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
                 })}
 
                 {/* Playlist Info Drill-down View */}
-                {(mode === "spotify" || mode === "youtube") && !query.trim() && selectedPlaylistId && (
+                {(mode === "spotify" || mode === "youtube") && selectedPlaylistId && (
                   <div className="flex flex-col gap-2">
                     <div className="sticky top-0 z-30 bg-black/95 backdrop-blur-xl pb-3 pt-2 -mx-2 px-2 w-[calc(100%+16px)] border-b border-white/5">
                       <button
@@ -1403,6 +1429,18 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
                         <ChevronLeft className="w-5 h-5" /> Back to Playlists
                       </button>
                     </div>
+
+                    {loadingPlaylist && !selectedPlaylistData && (
+                      <div className="flex items-center justify-center py-12">
+                        <Loader2 className="w-8 h-8 animate-spin text-white/30" />
+                      </div>
+                    )}
+
+                    {!loadingPlaylist && !selectedPlaylistData && (
+                      <div className="flex items-center justify-center py-12 text-xs text-white/50">
+                        Could not load playlist songs.
+                      </div>
+                    )}
 
                     {selectedPlaylistData && (
                       <>
@@ -1578,7 +1616,7 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
                 )}
 
                 {/* Local DB Songs (from Spotify library) */}
-                {dbResults.length > 0 && (
+                {!selectedPlaylistId && dbResults.length > 0 && (
                   <>
                     <div className="text-[10px] text-white/40 font-bold px-2 mb-1.5 mt-2">Saved songs</div>
                     {dbResults.map((r, idx) => {
@@ -1632,7 +1670,7 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
                 )}
 
                 {/* YouTube Results */}
-                {ytResults.map((r, idx) => {
+                {!selectedPlaylistId && ytResults.map((r, idx) => {
                   const isAdded = addedSongs.has(r.url);
                   return (
                     <div key={r.url}

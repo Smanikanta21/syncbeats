@@ -7,6 +7,8 @@ import { loadTypeScript } from './loadTypeScript.mjs';
 // State and refs persist across renders, and changed effects run their cleanup.
 let active;
 const react = {
+  memo: component => component,
+  useMemo: compute => compute(),
   useState(initial) {
     const h = active, i = h.cursor++;
     h.slots[i] ??= { value: typeof initial === 'function' ? initial() : initial };
@@ -178,4 +180,61 @@ test('restored placeholder artist metadata does not pollute the search query', t
   const { h, requests } = fixture(t);
   h.render({ ...saved, artist: 'Unknown Artist' });
   assert.equal(new URL(requests[0].url, 'https://syncbeats.test').searchParams.get('q'), 'Coldplay Yellow');
+});
+
+test('messy YouTube titles and Topic artists are cleaned before searching', t => {
+  const { h, requests } = fixture(t);
+  h.render({
+    title: 'Kesariya - Brahmāstra | Ranbir Kapoor | Alia Bhatt | Arijit Singh (Official Video)',
+    artist: 'Sony Music India - Topic',
+    duration: 268,
+  });
+  assert.equal(
+    new URL(requests[0].url, 'https://syncbeats.test').searchParams.get('q'),
+    'Sony Music India Kesariya - Brahmāstra',
+  );
+});
+
+test('plain lyrics render as an unsynced fallback when no timed lyrics exist', async t => {
+  const { h, requests } = fixture(t);
+  h.render({ title: 'Plain Track', artist: 'Artist', duration: 180 });
+  requests[0].respond([{ duration: 180, plainLyrics: 'First line\n\nSecond line' }]);
+  await setImmediate();
+  assert.equal(h.status, 'idle');
+  assert.equal(h.lines.length, 2);
+  assert.equal(h.lines[0].unsynced, true);
+  assert.equal(h.lines[0].text, 'First line');
+  assert.equal(h.lines[1].text, 'Second line');
+});
+
+test('sub-second duration jitter does not abort or wipe loaded lyrics', async t => {
+  const { h, requests } = fixture(t);
+  h.render({ title: 'Steady Track', artist: 'Artist', duration: 200.1 });
+  requests[0].respond([lyric('Steady line', 200)]);
+  await setImmediate();
+  h.render({ title: 'Steady Track', artist: 'Artist', duration: 200.4 });
+  assert.equal(requests.length, 1);
+  assert.equal(h.lines[0].text, 'Steady line');
+});
+
+test('letter-wise lyrics motion scales longer words more and keeps complex scripts intact', () => {
+  const { computeLetterFrame, splitWordIntoUnits } = loadTypeScript('lib/lyricsMotion.ts');
+  assert.deepEqual(splitWordIntoUnits('yeah'), ['y', 'e', 'a', 'h']);
+  assert.deepEqual(splitWordIntoUnits('केसरिया'), ['केसरिया']);
+
+  const quick = computeLetterFrame(0.12, 0.0, 0.2, 0, 2);   // quick "oh"
+  const held = computeLetterFrame(0.18, 0.0, 1.2, 0, 4);    // held "yeah"
+  assert.ok(quick.scale > 1.0 && quick.liftPx < 0);
+  assert.ok(held.scale > quick.scale, 'held word letters swell higher than quick syllables');
+  assert.ok(held.opacity > 0.34 && held.opacity <= 1);
+
+  const settled = computeLetterFrame(3.0, 0.0, 1.2, 3, 4);
+  assert.equal(settled.opacity, 1);
+  assert.equal(settled.scale, 1);
+  assert.equal(settled.liftPx, 0);
+  assert.equal(settled.settled, true);
+
+  const reduced = computeLetterFrame(0.18, 0.0, 1.2, 0, 4, true);
+  assert.equal(reduced.scale, 1);
+  assert.equal(reduced.liftPx, 0);
 });

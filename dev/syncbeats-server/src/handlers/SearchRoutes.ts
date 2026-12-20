@@ -191,6 +191,15 @@ export function findYtDlpPath(): string {
   return 'yt-dlp';
 }
 
+let ytDlpIpv6Unavailable = false;
+let ytDlpCooldownUntil = 0;
+const YT_DLP_FAILURE_COOLDOWN_MS = 120_000;
+
+function hasRapidApiKeys(): boolean {
+  const keysStr = process.env.RAPID_API_KEYS || process.env.RAPID_API_KEY;
+  return Boolean(keysStr && keysStr.split(',').some(k => k.trim()));
+}
+
 export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath: string, attemptTimeoutMs = 4000, allowLegacyFallbacks = true): Promise<string | null> {
   const watchUrl = `https://www.youtube.com/watch?v=${youtubeId}`;
   const { spawn } = require('child_process');
@@ -226,7 +235,11 @@ export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath:
           resolve(lines[0]);
         } else {
           if (stderr.trim()) {
-            console.warn(`[Search] yt-dlp attempt failed (IPv6:${useIpv6} ${extraArgs.join(' ')}): ${stderr.trim().slice(0, 150)}`);
+            const snippet = stderr.trim().slice(0, 150);
+            if (useIpv6 && /Network is unreachable|Errno 101|ENETUNREACH/i.test(stderr)) {
+              ytDlpIpv6Unavailable = true;
+            }
+            console.warn(`[Search] yt-dlp attempt failed (IPv6:${useIpv6} ${extraArgs.join(' ')}): ${snippet}`);
           }
           resolve(null);
         }
@@ -243,9 +256,11 @@ export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath:
   let url = await attempt(false, []);
   if (url) return url;
 
-  // Tier 2: IPv6 fallback — useful on bot-checked IPs where IPv6 has better luck
-  url = await attempt(true, []);
-  if (url) return url;
+  // Tier 2: IPv6 fallback — useful on bot-checked IPs unless Docker/host has no IPv6 route
+  if (!ytDlpIpv6Unavailable) {
+    url = await attempt(true, []);
+    if (url) return url;
+  }
   if (!allowLegacyFallbacks) return null;
 
   // Tier 3: play-dl fallback engine
@@ -277,11 +292,33 @@ export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath:
 }
 
 /** Resolve a fresh external URL without downloading or caching audio. */
-export function resolveYoutubeAudioSource(videoId: string, rapidOnly = false) {
-  return resolveFreshAudio(
-    () => rapidOnly ? Promise.resolve(null) : resolveYoutubeAudioDirectUrl(videoId, findYtDlpPath(), 3000, false),
-    () => getRapidApiUrl(videoId, AbortSignal.timeout(12_000)),
-  );
+export async function resolveYoutubeAudioSource(videoId: string, rapidOnly = false) {
+  const tryYtDlp = async () => {
+    const url = await resolveYoutubeAudioDirectUrl(videoId, findYtDlpPath(), 3000, false);
+    if (url) {
+      ytDlpCooldownUntil = 0;
+    } else if (hasRapidApiKeys()) {
+      ytDlpCooldownUntil = Date.now() + YT_DLP_FAILURE_COOLDOWN_MS;
+    }
+    return url;
+  };
+  const tryRapid = () => getRapidApiUrl(videoId, AbortSignal.timeout(8_000));
+
+  if (rapidOnly) {
+    return resolveFreshAudio(() => Promise.resolve(null), tryRapid);
+  }
+  // When yt-dlp recently timed out or failed on this host and RapidAPI is configured,
+  // try RapidAPI first instead of blocking every track for 3s+ (falling back to yt-dlp if RapidAPI fails).
+  if (hasRapidApiKeys() && Date.now() < ytDlpCooldownUntil) {
+    const rapid = await tryRapid();
+    if (rapid) {
+      try {
+        if (new URL(rapid).protocol === 'https:') return { url: rapid, provider: 'rapidapi' as const };
+      } catch {}
+    }
+    return resolveFreshAudio(tryYtDlp, () => Promise.resolve(null));
+  }
+  return resolveFreshAudio(tryYtDlp, tryRapid);
 }
 
 const exhaustedRapidKeys = new Set<string>();

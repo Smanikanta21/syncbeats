@@ -1071,7 +1071,6 @@ export function DynamicIsland() {
   const [volIndicator, setVolIndicator] = useState<{ amount: number; text: string } | null>(null);
   const volTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const localProgressRef = useRef(0);
   // ── Auto-sizing: measures actual rendered content height ──────────────────
   const [contentMeasureElement, setContentMeasureElement] = useState<HTMLDivElement | null>(null);
   const [measuredContentHeight, setMeasuredContentHeight] = useState(300);
@@ -1308,28 +1307,7 @@ export function DynamicIsland() {
   const isProfile = pathname.includes("/profile");
 
   const displayTime = audio.currentTime || 0;
-  const displayProgress = localProgressRef.current;
-
-  const _isPlayingRef = useRef(false);
-  const _getTruePosRef = useRef(audio.getTruePosition);
-  const _durationRef = useRef(0);
-  _isPlayingRef.current = audio.isPlaying;
-  _getTruePosRef.current = audio.getTruePosition;
-  _durationRef.current = audio.duration;
-
-  useEffect(() => {
-    let rafId: number;
-    const tick = () => {
-      if (_isPlayingRef.current) {
-        const pos = _getTruePosRef.current();
-        const dur = _durationRef.current;
-        if (dur > 0) localProgressRef.current = Math.min(1, pos / dur);
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, []);
+  const displayProgress = audio.duration > 0 ? Math.min(1, displayTime / audio.duration) : 0;
 
   const handleToggle = useCallback((e?: React.MouseEvent | KeyboardEvent) => {
     e?.stopPropagation();
