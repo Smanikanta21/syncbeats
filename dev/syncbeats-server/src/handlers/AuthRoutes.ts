@@ -1,3 +1,4 @@
+import { accountMutationEvents } from '../utils/accountChanges';
 // handlers/AuthRoutes.ts — /auth REST endpoints
 
 import { deviceUserAgent } from '../utils/clientDevice';
@@ -32,6 +33,7 @@ function getDeviceContext(req: Request): { deviceKey: string | null; userAgent: 
 
 export function createAuthRoutes(): Router {
   const router = Router();
+  router.use(accountMutationEvents(['profile', 'settings'], { matches: req => req.path === '/me' }));
   router.use('/native/google', nativeGoogleRoutes(authService));
 
   // POST /auth/register — rate limited

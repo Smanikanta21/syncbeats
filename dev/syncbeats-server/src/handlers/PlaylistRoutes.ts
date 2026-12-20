@@ -1,11 +1,37 @@
 import { Router } from 'express';
 import { requireAuth } from '../auth/authMiddleware';
 import prisma from '../db/prisma';
+import { accountMutationEvents } from '../utils/accountChanges';
 import { addManagedPlaylistTracks, deleteManagedPlaylist, playlistName, PlaylistInputError } from '../library/PlaylistManagement';
 import { libraryCatalog, playlistIndex, playlistTrackPage } from '../library/LibraryPages';
 import { APPLE_IMPORT_LIMIT, appleImportInput, importAppleMusic } from '../library/AppleMusicImport';
 
 const router = Router();
+router.use(accountMutationEvents(['playlists'], {
+  playlistId: req => ['library', 'apple-music'].includes(req.path.split('/')[1]) ? undefined : req.path.split('/')[1],
+}));
+
+// Library summaries only; songs are fetched when a playlist is opened.
+router.get('/', requireAuth, async (req, res) => {
+  try {
+    if (req.query.limit !== undefined || req.query.cursor !== undefined) {
+      return res.json(await playlistIndex(req.user!.sub, req.query));
+    }
+    const playlists = await prisma.playlist.findMany({
+      where: { userId: req.user!.sub },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: { id: true, name: true, description: true, coverUrl: true,
+        sourceType: true, sourceId: true, createdAt: true, updatedAt: true,
+        _count: { select: { tracks: true } } },
+    });
+    res.json({ playlists: playlists.map(({ _count, ...playlist }) => ({
+      ...playlist, trackCount: _count.tracks,
+    })) });
+  } catch (error) {
+    if (error instanceof PlaylistInputError) return res.status(error.status).json({ error: error.message });
+    res.status(500).json({ error: 'Failed to fetch library' });
+  }
+});
 
 router.get('/apple-music/import', requireAuth, (_req, res) => {
   res.json({ version: 1, maxTracks: APPLE_IMPORT_LIMIT });
@@ -173,7 +199,7 @@ router.delete('/:id/tracks/:trackId', requireAuth, async (req: any, res: any) =>
     }
 
     await prisma.playlistTrack.delete({
-      where: { id: trackId }
+      where: { id: trackId, playlistId: id }
     });
 
     res.json({ success: true });
@@ -288,34 +314,6 @@ router.post('/:id/enrich', requireAuth, async (req: any, res: any) => {
   } catch (error) {
     console.error('[PlaylistRoutes] Enrich error:', error);
     res.status(500).json({ error: 'Failed to enrich playlist' });
-  }
-});
-
-// GET /api/playlists - List the user's playlists with track counts
-router.get('/', requireAuth, async (req: any, res: any) => {
-  try {
-    const userId = req.user.sub;
-    if (req.query.limit !== undefined || req.query.cursor !== undefined) {
-      return res.json(await playlistIndex(userId, req.query));
-    }
-    const playlists = await prisma.playlist.findMany({
-      where: { userId },
-      orderBy: { updatedAt: 'desc' },
-      include: { _count: { select: { tracks: true } } },
-    });
-
-    res.json({
-      playlists: playlists.map(p => ({
-        id: p.id,
-        name: p.name,
-        trackCount: p._count.tracks,
-        sourceType: p.sourceType,
-        coverUrl: p.coverUrl,
-      })),
-    });
-  } catch (error) {
-    console.error('[PlaylistRoutes] List error:', error);
-    res.status(error instanceof PlaylistInputError ? error.status : 500).json({ error: error instanceof PlaylistInputError ? error.message : 'Failed to list playlists' });
   }
 });
 

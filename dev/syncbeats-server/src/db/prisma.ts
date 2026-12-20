@@ -93,11 +93,9 @@ export async function withDbRetry<T>(fn: () => Promise<T>, maxRetries = 2): Prom
         err?.code === 'P2024';
 
       if (attempt <= maxRetries && isConnectionError) {
-        console.warn(`[DB] Transient connection error (attempt ${attempt}/${maxRetries}), reconnecting...`);
-        try {
-          await prisma.$disconnect();
-        } catch {}
-        await new Promise((r) => setTimeout(r, 150 * attempt));
+        // Never tear down the shared pool under concurrent room requests.
+        console.warn(`[DB] Transient connection error (attempt ${attempt}/${maxRetries}), retrying...`);
+        await new Promise((r) => setTimeout(r, 150 * attempt + Math.random() * 75));
         continue;
       }
       throw err;
@@ -105,20 +103,5 @@ export async function withDbRetry<T>(fn: () => Promise<T>, maxRetries = 2): Prom
   }
 }
 
-// Auto-create beat_events_cache & admin_audit_logs tables if they don't exist yet
-void (async () => {
-  try {
-    await prisma.$executeRawUnsafe(`
-      CREATE TABLE IF NOT EXISTS "beat_events_cache" (
-        "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid(),
-        "spotify_id" TEXT NOT NULL UNIQUE,
-        "events" JSONB NOT NULL,
-        "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
-  } catch (err: any) {
-    // Ignore schema auto-creation notice
-  }
-})();
-
+// Schema creation belongs to the committed Prisma migrations.
 export default prisma;

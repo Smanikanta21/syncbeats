@@ -1,3 +1,5 @@
+import { accountMutationEvents } from '../utils/accountChanges';
+import { deviceUserAgent } from '../utils/clientDevice';
 // handlers/DeviceRoutes.ts - /devices REST endpoints
 
 import { Router, Request, Response } from 'express';
@@ -8,12 +10,13 @@ const repo = new DeviceRepository();
 
 export function createDeviceRoutes(): Router {
   const router = Router();
+  router.use(accountMutationEvents(['devices']));
 
   function getDeviceContext(req: Request): { deviceKey: string | null; userAgent: string | null } {
     const deviceId = req.header('x-device-id');
     return {
       deviceKey: deviceId?.trim() || null,
-      userAgent: req.header('user-agent') || null,
+      userAgent: deviceUserAgent(req.header('user-agent'), req.header('x-client-device')),
     };
   }
 

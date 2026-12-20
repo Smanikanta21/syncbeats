@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState, useCallback } from 'react';
+import { sortedMedian } from '../lib/syncClock';
 import { Socket } from 'socket.io-client';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -93,6 +94,9 @@ function ewmaBlend(current: number, target: number, alpha: number): number {
 export function useAdaptiveSync(socket: Socket): UseAdaptiveSyncReturn {
   // Start at 'good' — a conservative default until we have real measurements.
   const paramsRef    = useRef<AdaptiveParams>({ ...PARAM_TABLE.good });
+  // Carry fractional progress across bursts. Rounding each intermediate step
+  // leaves the sample count stuck at five when the target is four.
+  const sampleCount = useRef(PARAM_TABLE.good.NTP_SAMPLE_COUNT);
   const qualityRef   = useRef<NetworkQuality>('good');
   const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('good');
 
@@ -101,7 +105,7 @@ export function useAdaptiveSync(socket: Socket): UseAdaptiveSyncReturn {
 
     // Compute median RTT and IQR-based jitter from raw samples
     const sorted     = [...rttSamples].sort((a, b) => a - b);
-    const medianRtt  = sorted[Math.floor(sorted.length / 2)];
+    const medianRtt  = sortedMedian(sorted);
     const q1         = sorted[Math.floor(sorted.length * 0.25)];
     const q3         = sorted[Math.floor(sorted.length * 0.75)];
     const jitter     = q3 - q1;
@@ -111,8 +115,9 @@ export function useAdaptiveSync(socket: Socket): UseAdaptiveSyncReturn {
     const current    = paramsRef.current;
 
     // EWMA-blend all numeric params so there are no sudden jumps between tiers
+    sampleCount.current = ewmaBlend(sampleCount.current, target.NTP_SAMPLE_COUNT, EWMA_ALPHA);
     paramsRef.current = {
-      NTP_SAMPLE_COUNT:        Math.round(ewmaBlend(current.NTP_SAMPLE_COUNT,        target.NTP_SAMPLE_COUNT,        EWMA_ALPHA)),
+      NTP_SAMPLE_COUNT:        Math.round(sampleCount.current),
       NTP_RTT_GATE_MS:         Math.round(ewmaBlend(current.NTP_RTT_GATE_MS,         target.NTP_RTT_GATE_MS,         EWMA_ALPHA)),
       NTP_PING_GAP_MS:         Math.round(ewmaBlend(current.NTP_PING_GAP_MS,         target.NTP_PING_GAP_MS,         EWMA_ALPHA)),
       NTP_RESYNC_INTERVAL_MS:  Math.round(ewmaBlend(current.NTP_RESYNC_INTERVAL_MS,  target.NTP_RESYNC_INTERVAL_MS,  EWMA_ALPHA)),
@@ -134,7 +139,7 @@ export function useAdaptiveSync(socket: Socket): UseAdaptiveSyncReturn {
     }
 
     // Report stats to server so other participants can see this device's link quality
-    socket.emit('sync:stats', { roomId, latency: medianRtt, jitter });
+    if (socket.connected) socket.volatile.emit('sync:stats', { roomId, latency: medianRtt, jitter });
   }, [socket]);
 
   return { paramsRef, networkQuality, reportBurst };

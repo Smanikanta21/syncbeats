@@ -22,7 +22,8 @@ export function browserDeviceAnnouncement(device: ReturnType<typeof classifyBrow
   participant?: { outputDeviceName?: string | null; outputDeviceType?: string | null }) {
   const existingName = participant?.outputDeviceName?.trim();
   const genericName = !existingName || /^(default|default output|system default|mac|macintosh|computer|speakers?|built-in speakers?)$/i.test(existingName);
-  const deviceName = genericName ? device.name : existingName;
+  const staleTabletName = device.name === "iPad" && /^(Mac|Macintosh|iPhone|iPad|Device|Default|Default Output)(\s+\((Mobile )?Safari\))?$/i.test(existingName ?? "");
+  const deviceName = genericName || staleTabletName ? device.name : existingName;
   const deviceType = device.type;
   if (participant?.outputDeviceName === deviceName && participant?.outputDeviceType === deviceType) return;
   return { deviceName, deviceType };

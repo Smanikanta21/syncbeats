@@ -1,7 +1,7 @@
 // db/DeviceRepository.ts — Prisma-based implementation
 
 import prisma from './prisma';
-import { UAParser } from 'ua-parser-js';
+import { correctedDeviceName, defaultDeviceName } from '../utils/clientDevice';
 
 export interface PublicDevice {
   id:           string;
@@ -35,22 +35,7 @@ export class DeviceRepository {
     });
 
     if (existing) {
-      let newName = existing.name;
-      
-      // Auto-upgrade legacy or generic numbered names (e.g., 'Mac 1', 'iPhone 2', or just 'Mac')
-      // to the new smart naming convention when the user logs in or loads the app.
-      const isGeneric = userAgent?.includes('SyncBeatsDevice/iPad')
-        ? /^(Mac|iPhone|iPad|Android|Windows|Linux|Device)(\s+\d+)?$/i.test(existing.name)
-        : /(Mac|iPhone|iPad|Android|Windows|Linux|Device)(\s+\d+)?$/i.test(existing.name);
-      
-      const isCorrectedIPadDefault = !!userAgent?.includes('SyncBeatsDevice/iPad') &&
-        existing.name === this.buildDefaultDeviceName(ownerName, existing.userAgent);
-      if ((isGeneric || isCorrectedIPadDefault) && userAgent) {
-        const smartName = this.buildDefaultDeviceName(ownerName, userAgent);
-        if (smartName && smartName !== existing.name) {
-          newName = smartName;
-        }
-      }
+      const newName = correctedDeviceName(existing.name, ownerName, existing.userAgent, userAgent);
 
       const updated = await prisma.device.update({
         where: { id: existing.id },
@@ -143,25 +128,6 @@ export class DeviceRepository {
     return this.mapDevice(updated);
   }
 
-  async findByUserAndKey(
-    userId: string,
-    deviceKey: string
-  ): Promise<PublicDevice | null> {
-    const device = await prisma.device.findUnique({
-      where: { userId_deviceKey: { userId, deviceKey } }
-    });
-    return device ? this.mapDevice(device) : null;
-  }
-
-  async findByIdAndUser(
-    userId: string,
-    deviceId: string
-  ): Promise<PublicDevice | null> {
-    const device = await prisma.device.findUnique({ where: { id: deviceId } });
-    if (!device || device.userId !== userId) return null;
-    return this.mapDevice(device);
-  }
-
   async replaceCurrentWithExisting(
     userId: string,
     currentDeviceKey: string,
@@ -228,41 +194,6 @@ export class DeviceRepository {
   }
 
   private buildDefaultDeviceName(ownerName: string, userAgent: string | null): string {
-    const owner = ownerName?.trim() || 'My';
-    const suffix = owner === 'My' ? '' : `'s`;
-    
-    if (!userAgent) {
-      return `${owner}${suffix} Device`.trim();
-    }
-    
-    const parser = new UAParser(userAgent);
-    const os = parser.getOS();
-    const browser = parser.getBrowser();
-    const device = parser.getDevice();
-    
-    let platformLabel = "Device";
-    
-    // Prioritize exact device model if available (e.g. Android models)
-    if (/iPad/i.test(userAgent)) {
-      platformLabel = "iPad";
-    } else if (device.model) {
-      platformLabel = device.model;
-      if (platformLabel.toLowerCase() === "macintosh" || platformLabel.toLowerCase() === "macbook") {
-        platformLabel = "Mac";
-      }
-    } else if (os.name) {
-      if (os.name.includes("Mac OS")) platformLabel = "Mac";
-      else if (os.name.includes("iOS")) platformLabel = "iPhone";
-      else if (os.name.includes("Windows")) platformLabel = "Windows PC";
-      else if (os.name.includes("Android")) platformLabel = "Android Phone";
-      else platformLabel = os.name;
-    }
-
-    // Append browser name if desktop
-    if (browser.name && !device.type && !["iPhone", "Android Phone"].includes(platformLabel)) {
-      return `${owner}${suffix} ${platformLabel} (${browser.name})`.trim();
-    }
-
-    return `${owner}${suffix} ${platformLabel}`.trim();
+    return defaultDeviceName(ownerName, userAgent);
   }
 }

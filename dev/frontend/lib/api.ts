@@ -132,9 +132,12 @@ export async function request<T>(
       cache: 'no-store',
       ...options,
       headers,
-      signal: options.signal ?? AbortSignal.timeout(timeoutMs ?? 30000),
+      signal: options.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs ?? 30000)])
+        : AbortSignal.timeout(timeoutMs ?? 30000),
     });
   } catch (err: any) {
+    if (options.signal?.aborted) throw err;
     if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
       notifyServerError("SyncBeats Server is not responding");
       throw new ApiError("Server not responding — please check your connection and try again.", 0);
@@ -380,15 +383,15 @@ export const roomsApi = {
       method: 'POST',
     }, true),
 
-  searchYoutube: (roomId: string, query: string) =>
-    request<any[]>(`/rooms/${roomId}/youtube-search?q=${encodeURIComponent(query)}`, {}, true),
+  searchYoutube: (roomId: string, query: string, signal?: AbortSignal) =>
+    request<any[]>(`/rooms/${roomId}/youtube-search?q=${encodeURIComponent(query)}`, { signal }, true, 10000),
 
-  searchLocalSongs: (query: string) =>
-    request<{ results: any[] }>(`/search/songs?q=${encodeURIComponent(query)}`, {}, true),
+  searchLocalSongs: (query: string, signal?: AbortSignal) =>
+    request<{ results: any[] }>(`/search/songs?q=${encodeURIComponent(query)}`, { signal }, true, 6000),
 
-  async searchSpotifyPlaylists(query: string): Promise<any[]> {
+  async searchSpotifyPlaylists(query: string, signal?: AbortSignal): Promise<any[]> {
     try {
-      const data = await request<{ playlists: any[] }>(`/spotify/search?q=${encodeURIComponent(query)}`);
+      const data = await request<{ playlists: any[] }>(`/spotify/search?q=${encodeURIComponent(query)}`, { signal }, false, 6000);
       return data.playlists || [];
     } catch {
       return [];
@@ -415,8 +418,8 @@ export const roomsApi = {
   updatePlaylist: (id: string, data: { name?: string, coverUrl?: string }) => request<{ playlist: any }>(`/api/playlists/${id}`, { method: 'PUT', body: JSON.stringify(data) }, true),
   deletePlaylist: (id: string) => request<{ ok: boolean }>(`/api/playlists/${id}`, { method: 'DELETE' }, true),
 
-  suggestYoutube: (query: string) =>
-    request<string[]>(`/rooms/youtube/suggest?q=${encodeURIComponent(query)}`, {}, true),
+  suggestYoutube: (query: string, signal?: AbortSignal) =>
+    request<string[]>(`/rooms/youtube/suggest?q=${encodeURIComponent(query)}`, { signal }, true, 4000),
 };
 
 export const youtubeApi = {
@@ -444,6 +447,12 @@ export const youtubeApi = {
       method: 'POST',
       body: JSON.stringify({ playlistId, videoId })
     }, true),
+};
+
+export const accountPlaylistsApi = {
+  summaries: () => request<{ playlists: import('./playlistData').PlaylistSummary[] }>('/api/playlists', {}, true),
+  addTrack: (playlistId: string, data: { youtubeId: string; title: string; artist?: string; thumbnail?: string; duration?: number }) =>
+    request<{ ok: boolean }>(`/api/playlists/${playlistId}/tracks`, { method: 'POST', body: JSON.stringify(data) }, true),
 };
 
 export const spotifyApi = {

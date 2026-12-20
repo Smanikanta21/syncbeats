@@ -1,3 +1,6 @@
+import { searchTerm } from '../services/catalogSearch';
+import { catalogLimiter } from '../middleware/rateLimiter';
+import { accountMutationEvents } from '../utils/accountChanges';
 import { Router } from 'express';
 import { requireAuth } from '../auth/authMiddleware';
 import prisma, { sanitizeNullBytes } from '../db/prisma';
@@ -121,6 +124,10 @@ export async function getUserSpotifyToken(userId: string): Promise<string | null
 
 export function createSpotifyRoutes(): Router {
   const router = Router();
+  router.use(accountMutationEvents(['playlists', 'profile'], {
+    matches: req => req.path === '/import' || req.path === '/disconnect' || req.path.startsWith('/my-playlists/'),
+    playlistId: req => req.path.startsWith('/my-playlists/') ? req.path.split('/')[2] : undefined,
+  }));
 
   // GET /spotify/auth — redirect to Spotify OAuth
   // Accepts ?token= as query param because this is a browser redirect (no Authorization header possible)
@@ -247,11 +254,12 @@ export function createSpotifyRoutes(): Router {
   });
 
   // GET /spotify/search — search playlists in our DB (imported or native)
-  router.get('/search', async (req: any, res: any) => {
-    const q = req.query.q as string;
-    if (!q) return res.status(400).json({ error: 'Missing query' });
+  router.get('/search', catalogLimiter, async (req: any, res: any) => {
+    const q = searchTerm(req.query.q);
+    if (!q) return res.status(400).json({ error: 'Enter a search of 1 to 200 characters.' });
 
     try {
+      const start = performance.now();
       const dbPlaylists = await prisma.playlist.findMany({
         where: {
           OR: [
@@ -259,8 +267,9 @@ export function createSpotifyRoutes(): Router {
             { description: { contains: q, mode: 'insensitive' } }
           ]
         },
-        include: {
-          tracks: true,
+        select: {
+          id: true, name: true, description: true, coverUrl: true, sourceId: true,
+          _count: { select: { tracks: true } },
           user: {
             select: {
               name: true,
@@ -270,16 +279,18 @@ export function createSpotifyRoutes(): Router {
         take: 8,
       });
 
-      const playlists = dbPlaylists.map((p: any) => ({
+      const playlists = dbPlaylists.map(p => ({
         id:          p.id,
         name:        p.name,
         description: p.description,
         coverUrl:    p.coverUrl,
-        trackCount:  p.tracks?.length || 0,
+        trackCount:  p._count.tracks,
         owner:       p.user?.name || 'SyncBeats',
         url:         p.sourceId || `https://open.spotify.com/playlist/${p.id}`,
       }));
 
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Server-Timing', `playlists;dur=${(performance.now() - start).toFixed(2)}`);
       res.json({ playlists });
     } catch (err) {
       console.error('[Spotify] DB Search error:', err);

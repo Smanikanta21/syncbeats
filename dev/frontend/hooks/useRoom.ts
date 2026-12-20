@@ -20,7 +20,7 @@ import { isSameTrack } from '../lib/trackIdentity';
 import { applyQueueUpdate, normalizeRoomSnapshot, type QueueUpdate } from '../lib/roomState';
 import { resolvePlayableTrack } from '../lib/trackDownload';
 import { updateTransferActivities, visibleTransferActivity } from '../lib/transferActivity';
-import { estimateClockSample, selectClockOffset } from '../lib/syncClock';
+import { estimateClockSample, selectClockOffset, probeClock } from '../lib/syncClock';
 
 interface UseRoomOptions {
   roomId:      string;
@@ -169,7 +169,6 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     lastBurstRttsRef,
   });
 
-  const seqRef = useRef(0);
   const syncInFlightRef = useRef(false);
   const hasClockSync = useRef(false);
   const reportedBlockedRef = useRef<boolean | null>(null);
@@ -338,29 +337,6 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     }
   }, [roomId, socket, getTrackTitle, loadAndSetTrack, setSnapshot]);
 
-  const pingOnce = useCallback((seq: number) => new Promise<{ t0: number; t1: number; t2: number; t3: number; elapsedMs: number }>((resolve) => {
-    const t0 = Date.now();
-    const perf0 = performance.now();
-    const timeout = window.setTimeout(() => {
-      socket.off('sync:pong', onPong);
-      const elapsedMs = performance.now() - perf0;
-      resolve({ t0, t1: Number.NaN, t2: Number.NaN, t3: t0 + elapsedMs, elapsedMs });
-    }, 1000);
-
-    const onPong = ({ t1, t2, seq: pongSeq }: { t1: number; t2: number; seq?: number }) => {
-      if (pongSeq !== seq) return;
-      window.clearTimeout(timeout);
-      socket.off('sync:pong', onPong);
-      // Reconstruct receive wall-time from monotonic elapsed time. This keeps
-      // OS clock corrections during an in-flight ping out of the offset math.
-      const elapsedMs = performance.now() - perf0;
-      resolve({ t0, t1, t2, t3: t0 + elapsedMs, elapsedMs });
-    };
-
-    socket.on('sync:pong', onPong);
-    socket.emit('sync:ping', { t0, seq });
-  }), [socket]);
-
   const runNtpBurst = useCallback((): Promise<void> => {
     if (!socket.connected) return Promise.resolve();
     if (ntpPromiseRef.current) return ntpPromiseRef.current;
@@ -374,8 +350,8 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     const rttSamples:    number[] = []; // ALL rtts (including rejected) for quality classification
 
     for (let i = 0; i < p.NTP_SAMPLE_COUNT; i++) {
-      const seq = ++seqRef.current;
-      const { t0, t1, t2, t3, elapsedMs } = await pingOnce(seq);
+      if (generation !== connectionGenerationRef.current || !socket.connected) return;
+      const { t0, t1, t2, t3, elapsedMs } = await probeClock(socket, 1000);
       if (generation !== connectionGenerationRef.current || !socket.connected) return;
       const sample = estimateClockSample({ t0, t1, t2, t3 });
       const validServerSample = Number.isFinite(t1) && Number.isFinite(t2) && Number.isFinite(sample.rttMs) && sample.rttMs >= 0;
@@ -384,7 +360,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       if (validServerSample) {
         offsetSamples.push(sample);
       }
-      await new Promise(r => setTimeout(r, p.NTP_PING_GAP_MS));
+      if (i + 1 < p.NTP_SAMPLE_COUNT) await new Promise(r => setTimeout(r, p.NTP_PING_GAP_MS));
     }
 
     if (generation !== connectionGenerationRef.current || !socket.connected) return;
@@ -421,7 +397,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     });
     ntpPromiseRef.current = work;
     return work;
-  }, [pingOnce, reportBurst, roomId, socket, sync]); // paramsRef is a stable ref, not listed
+  }, [reportBurst, roomId, socket, sync]); // paramsRef is a stable ref, not listed
 
   // NTP resync — self-scheduling so the interval dynamically follows paramsRef.
   // Each burst schedules the next one after it finishes, reading the current
@@ -531,7 +507,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       stopJoinRetries = roomJoinRetry(() => {
         if (!cancelled && socket.connected && !joinedRef.current) {
           socket.emit('room:join', {
-            roomId, displayName, userId, deviceId: getDeviceId(), isReady: false,
+            roomId, displayName, userId, deviceId: getDeviceId(), deviceType: currentBrowserDevice().type, isReady: false,
           });
         }
       });
@@ -684,18 +660,20 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     };
     socket.on('room:participantJoined', handleParticipantJoined);
 
+    const handleStats = (stats: Pick<Participant, 'socketId' | 'latency' | 'jitter'>) => {
+      setParticipants(prev => prev.map(p => p.socketId === stats.socketId
+        ? { ...p, latency: stats.latency, jitter: stats.jitter } : p));
+    };
+    socket.on('room:participantStats', handleStats);
+
     const handleParticipantLeft = (socketId: string) => {
-      setParticipants(prev => {
-        const leaving = prev.find(x => x.socketId === socketId);
-        if (leaving && leaving.socketId !== socket.id) {
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent("syncbeats:room-activity", {
-              detail: { type: "leave", displayName: leaving.displayName }
-            }));
-          }
-        }
-        return prev.filter(x => x.socketId !== socketId);
-      });
+      const leaving = snapshotRef.current?.participants.find(p => p.socketId === socketId);
+      if (leaving && socketId !== socket.id) {
+        window.dispatchEvent(new CustomEvent("syncbeats:room-activity", {
+          detail: { type: "leave", displayName: leaving.displayName }
+        }));
+      }
+      setParticipants(prev => prev.filter(p => p.socketId !== socketId));
       // Clean up stale deviceSyncProgress for departed socket
       setDeviceSyncProgress(prev => {
         if (!(socketId in prev)) return prev;
@@ -814,7 +792,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     const handleRoomKicked = ({ reason }: { reason?: string } = {}) => {
       console.warn('[Room] Kicked from room:', reason);
       joinedRef.current = false;
-      socket.disconnect();
+      if (socket.connected) socket.emit('room:leave', { roomId });
       setJoinStatus('denied');
 
     };
@@ -911,6 +889,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       socket.off('room:snapshot', handleSnapshot);
       socket.off('room:stateChanged', handleStateChanged);
       socket.off('room:participantJoined', handleParticipantJoined);
+      socket.off('room:participantStats', handleStats);
       socket.off('room:participantLeft', handleParticipantLeft);
       socket.off('room:trackSet', handleTrackSet);
       socket.off('room:reset', handleRoomReset);
@@ -1173,7 +1152,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       }
 
       const nowServer = Date.now() + clockOffsetRef.current;
-      const isPastStart = snap.startEpoch == null || nowServer >= snap.startEpoch;
+      const isPastStart = snap.startEpoch == null || nowServer >= snap.startEpoch + (snap.pauseOffset ?? 0) * 1000;
       const shouldBePlaying = snap.isPlaying && isPastStart;
 
       // Local state is blocked if we should be playing but audio is not playing, or if we have a loading/playback error
@@ -1351,7 +1330,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     sync.idle();
     audioRef.current.clearTrack();
     if (socket.connected) socket.emit('room:leave', { roomId });
-    socket.disconnect();
+    // Account updates keep using the shared connection outside this room.
   }, [socket, roomId, sync]);
 
   // Socket only — the REST twins do the same mutation, and firing both produced

@@ -3,8 +3,10 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useCallback, useState } from "react";
 import { use } from "react";
+import dynamic from 'next/dynamic';
+import { useAmbientMode } from '../../../../hooks/useAmbientMode';
 import { useRoom } from "../../../../hooks/useRoom";
-import { roomJoinTimedOut } from "../../../../lib/roomJoinRetry";
+import { roomJoinTimedOut } from "@/lib/roomJoinRetry";
 import { useAudio } from "../../../../context/AudioContext";
 import { useAuth } from "../../../../context/AuthContext";
 import { useWakeLock } from "../../../../hooks/useWakeLock";
@@ -16,13 +18,15 @@ import { RoomDashboard } from "../../../../components/room/RoomDashboard";
 import { SpatialBeatNodes } from "../../../../components/room/SpatialBeatNodes";
 
 import { AppFeedback } from "../../../../components/feedback/AppFeedback";
-import { FluidField } from "../../../../components/fluid/FluidField";
 import { getTrackThumbnailUrl } from "../../../../lib/colorExtractor";
 import { cn } from "../../../../lib/utils";
+
+const FluidField = dynamic(() => import('../../../../components/fluid/FluidField').then(module => module.FluidField), { ssr: false });
 
 export default function RoomPage({ params }: { params: Promise<{ id: string }> }) {
   const router = useRouter();
   const audio = useAudio();
+  const { mode: ambientMode } = useAmbientMode();
   const { user, device, loading: authLoading } = useAuth();
   const { retryNow } = useConnection();
   const resolvedParams = use(params);
@@ -31,10 +35,8 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
   const [isTimedOut, setIsTimedOut] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
 
-  // True once the fluid solver is actually running, which stands down
-  // SpatialBeatNodes' gradient layer so the two ambient systems never stack.
-  // When the fluid can't run (no WebGL2, low tier, reduced motion), this stays
-  // false and SpatialBeatNodes remains the ambient background as before.
+  // Render only one background system; the light nodes are the fallback when
+  // an explicitly enabled fluid renderer cannot run on this device.
   const [fluidActive, setFluidActive] = useState(false);
 
 
@@ -307,7 +309,8 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
         </div>
       )}
 
-      <FluidField
+      {/* GPU code is loaded and mounted only after this device opts in. */}
+      {ambientMode === 'immersive' && <FluidField
         isPlaying={audio.isPlaying}
         startEpoch={snapshot?.startEpoch ?? null}
         clockOffset={clockOffset}
@@ -315,11 +318,11 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
           snapshot?.queue?.find((q) => q.isCurrent) ?? { trackUrl: snapshot?.trackUrl ?? undefined },
         )}
         onActiveChange={setFluidActive}
-      />
+      />}
 
       {/* Spatial Beat Nodes (Visual representation of beat pulses mapped behind room elements) */}
       <SpatialBeatNodes
-        suppressGradient={fluidActive}
+        suppressGradient={ambientMode === 'immersive' && fluidActive}
         coverUrl={getTrackThumbnailUrl(snapshot?.queue?.find(q => q.isCurrent) ?? { trackUrl: snapshot?.trackUrl ?? audio.trackUrl ?? undefined })}
       />
 

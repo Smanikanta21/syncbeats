@@ -79,8 +79,6 @@ export class RoomQueue {
     return this.currentId ? this.byId(this.currentId) : null;
   }
 
-  find(id: string): QueueItem | null { return this.byId(id); }
-
   findByUrl(trackUrl: string): QueueItem | null {
     const id = this.byKey.get(trackKey(trackUrl));
     return id ? this.byId(id) : null;

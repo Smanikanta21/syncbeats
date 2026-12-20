@@ -1,408 +1,257 @@
-# SyncBeats System Design & Architecture Diagrams
+# SyncBeats web architecture
 
-This document contains a comprehensive suite of highly interactive system design, flow, data, and deployment diagrams for SyncBeats. It details how the Next.js frontend, Express/Socket.io backend, PostgreSQL DB, S3 Storage, and YouTube integration work together in harmony.
+Start with [local setup](../dev/LOCAL_DEVELOPMENT.md), [frontend loading and fetching](#frontend-loading-hierarchy), [performance measurements](PERFORMANCE.md), [audio delivery](AUDIO_DELIVERY.md) or [clock math](GLOBAL_SYNC_DESIGN.md). These diagrams describe the web packages in this checkout. Native implementations have separate playback and networking paths.
 
-> Current synchronization assumptions and the global-region design are documented in [GLOBAL_SYNC_DESIGN.md](./GLOBAL_SYNC_DESIGN.md). The diagrams below describe the current code paths; they are not an acoustic performance claim.
-
----
-
-## Table of Contents
-1. [Use Case Diagram (System Interactions)](#1-use-case-diagram-system-interactions)
-2. [Class Diagram (Object-Oriented Architecture)](#2-class-diagram-object-oriented-architecture)
-3. [Sequence Diagram (Real-time Sync & Playback Flow)](#3-sequence-diagram-real-time-sync--playback-flow)
-4. [Entity-Relationship (ER) Diagram (Database Schema)](#4-entity-relationship-er-diagram-database-schema)
-5. [Component & Deployment Diagram (Infrastructure & Network Layers)](#5-component--deployment-diagram-infrastructure--network-layers)
-
----
-
-## 1. Use Case Diagram (System Interactions)
-
-This diagram outlines how different users (Guests, Registered Hosts, and Registered Participants) interact with various services and features in SyncBeats.
+## Deployment and adapters
 
 ```mermaid
-graph TB
-    %% Styling and Theme
-    classDef actor fill:#e1f5fe,stroke:#0288d1,stroke-width:2px,color:#01579b;
-    classDef usecase fill:#efebe9,stroke:#5d4037,stroke-width:1px,color:#3e2723,shape:ellipse;
-    classDef boundary fill:#fdfefe,stroke:#b0bec5,stroke-width:2px,stroke-dasharray: 5 5;
-
-    %% Actors
-    subgraph Users [" "]
-        Guest["Guest User\n(Unregistered)"]:::actor
-        Host["Host User\n(Room Creator)"]:::actor
-        Participant["Participant User\n(Room Member)"]:::actor
-    end
-
-    %% Boundary
-    subgraph SyncBeats ["SyncBeats Web Application System Boundary"]
-        %% Authentication Cases
-        subgraph AuthUC ["Auth & Devices"]
-            UC1["Register / Login\n(Local or Google OAuth)"]:::usecase
-            UC2["Register Device & Name"]:::usecase
-        end
-
-        %% Room management Cases
-        subgraph RoomUC ["Room Management"]
-            UC3["Create Sync Room"]:::usecase
-            UC4["Join Sync Room via URL/ID"]:::usecase
-            UC5["Leave / Close Room"]:::usecase
-            UC6["Transfer Room Host Role"]:::usecase
-        end
-
-        %% Playback Cases
-        subgraph PlaybackUC ["Playback & Control"]
-            UC7["Play / Pause Stream\n(Synchronized)"]:::usecase
-            UC8["Seek Track Position\n(Synchronized)"]:::usecase
-            UC9["Spatial Audio (Beta / Coming soon; disabled)"]:::usecase
-        end
-
-        %% Track handling Cases
-        subgraph TrackUC ["Media & Queues"]
-            UC10["Upload Local Audio\n(MP3, WAV, M4A)"]:::usecase
-            UC11["Search YouTube Songs"]:::usecase
-            UC12["Play direct YT URL\n(Beta Stream)"]:::usecase
-            UC13["Download & Play via YT\n(Reliable Sync)"]:::usecase
-        end
-    end
-
-    %% External Systems
-    Google["Google Identity Provider"]:::actor
-    S3["AWS S3 Asset Storage"]:::actor
-    YT["YouTube Video CDN"]:::actor
-
-    %% Relationships
-    Guest --> UC1
-    Guest --> UC4
-    
-    Host --> UC2
-    Host --> UC3
-    Host --> UC5
-    Host --> UC6
-    Host --> UC7
-    Host --> UC8
-    Host --> UC9
-    Host --> UC10
-    Host --> UC11
-    Host --> UC12
-    Host --> UC13
-
-    Participant --> UC2
-    Participant --> UC4
-    Participant --> UC5
-    Participant --> UC7
-    Participant --> UC8
-    Participant --> UC9
-    Participant --> UC10
-    Participant --> UC11
-    Participant --> UC12
-    Participant --> UC13
-
-    %% Extending & Including Use Cases
-    UC3 -.->|includes| UC2
-    UC4 -.->|includes| UC2
-    UC10 -.->|uploads to| S3
-    UC13 -.->|downloads from| YT
-    UC13 -.->|uploads to| S3
-    UC12 -.->|links to| YT
-    UC1 -.->|uses| Google
-
+flowchart LR
+  Browser["Browser and Web Audio"] -->|HTTP /api| Next["Next.js"]
+  Next -->|rewrites| API["Express routes"]
+  Browser <-->|Socket.IO| Socket["SocketHandler"]
+  subgraph Node["One Node.js room authority"]
+    API --> Rooms["RoomManager"]
+    Socket --> Rooms
+    Rooms --> Room["Room and RoomQueue"]
+    Room -->|events via manager| Socket
+    Socket --> Persist["RoomPersistence"]
+    Persist --> Repo["RoomRepository"]
+    API --> Prisma["Prisma Client"]
+    Repo --> Prisma
+  end
+  Prisma --> PG[(PostgreSQL)]
+  Socket -. optional broadcast adapter .-> Redis[(Redis)]
+  API -->|metadata and URL resolution| Providers["Music providers"]
+  Browser -->|fresh HTTPS URL| CDN["Provider CDN"]
+  Visualizer["Optional private visualizer"] --> PG
 ```
 
----
+This is a modular monolith. Express and Socket.IO adapt HTTP requests and socket events to application operations. The transport-independent [Room](../dev/syncbeats-server/src/core/Room.ts) emits state transitions. [RoomManager](../dev/syncbeats-server/src/core/RoomManager.ts) owns the in-process registry. [SocketHandler](../dev/syncbeats-server/src/handlers/SocketHandler.ts) broadcasts events and schedules writes. Repositories wrap some Prisma access, while catalog routes also query Prisma directly. This is a partial separation of adapters and domain logic.
 
-## 2. Class Diagram (Object-Oriented Architecture)
+**Keep one room authority per room.** Single-process Socket.IO uses its memory adapter. Setting `REDIS_URL` on the server enables an optional Redis broadcast adapter. The included Compose server does not set that variable. Redis does not replicate Room objects, readiness, timers, cache entries or write ordering. Two workers independently changing the same room can issue different epochs and overwrite the queue. Before adding replicas, route HTTP and socket commands for a room to one owner, handle failover with versioned writes, and keep polling connections on the same worker. Test owner failure and reconnects before enabling this topology.
 
-This class diagram represents the core logical models, managers, state machines, and API handlers powering the SyncBeats backend environment.
+## Frontend loading hierarchy
+
+**A visible room, a joined device and a playable track are three separate milestones.** The first allows the page to show data, the second enables shared commands, and the third lets this device participate in synchronized playback.
+
+### What appears on screen
+
+The [root layout](../dev/frontend/app/layout.tsx) mounts loading, theme, connection, authentication, audio, search, beat and visualizer providers. The [session layout](../dev/frontend/app/%28session%29/layout.tsx) adds upload and sync state. Provider nesting determines which state a component can read. Requests can overlap.
 
 ```mermaid
-classDiagram
-    %% Core Backend Classes
-    class SyncBeatsServer {
-        -app: Express
-        -httpServer: HttpServer
-        -io: Server
-        -roomManager: RoomManager
-        -socketHandler: SocketHandler
-        -roomRepo: RoomRepository
-        +constructor()
-        -setupMiddleware() void
-        -setupRoutes() void
-        -setupSocketIO() void
-        -setupRoomCleanup() void
-        +start() void
-    }
-
-    class RoomManager {
-        -static instance: RoomManager
-        -rooms: Map~string, Room~
-        -socketRooms: Map~string, Set~string~~
-        -constructor()
-        +static getInstance() RoomManager
-        +getOrCreate(roomId: string) Room
-        +get(roomId: string) Room
-        +list() string[]
-        +remove(roomId: string) void
-        +trackSocket(socketId: string, roomId: string) void
-        +handleDisconnect(socketId: string) void
-        -wireRoomEvents(room: Room) void
-    }
-
-    class Room {
-        +roomId: string
-        -state: PlaybackState
-        -position: number
-        -trackUrl: string
-        -hostId: string
-        -participants: Map~string, Participant~
-        -queue: TrackQueueItem[]
-        -spatial: Map~string, SpatialPosition~
-        -timeline: object
-        +constructor(roomId: string)
-        +initializeFromDatabase(data: object) void
-        +play(requesterId: string) void
-        +pause(requesterId: string, positionMs: number) void
-        +seek(requesterId: string, positionMs: number) void
-        +addParticipant(socketId: string, p: Participant) void
-        +removeParticipant(socketId: string) void
-        +addToQueue(item: TrackQueueItem) void
-        +snapshot() RoomSnapshot
-    }
-
-    class PlaybackState {
-        <<enumeration>>
-        IDLE
-        PLAYING
-        PAUSED
-    }
-
-    class SocketHandler {
-        -io: Server
-        -roomManager: RoomManager
-        -roomRepo: RoomRepository
-        +constructor(io, rm, repo)
-        +register(socket: Socket) void
-        -handlePlay(socket, payload) void
-        -handlePause(socket, payload) void
-        -handleSeek(socket, payload) void
-        -handleClockPing(socket, payload) void
-    }
-
-    class RoomRepository {
-        -prisma: PrismaClient
-        +constructor()
-        +getRoom(roomId: string) Promise~Room~
-        +enqueueTrack(roomId, userId, trackData) Promise~object~
-        +getUserStorageUsageBytes(userId) Promise~number~
-        +removeRoom(roomId) Promise~void~
-    }
-
-    %% Relationships & Associations
-    SyncBeatsServer *-- RoomManager : composes
-    SyncBeatsServer *-- SocketHandler : composes
-    SyncBeatsServer *-- RoomRepository : composes
-    RoomManager o-- Room : manages (1-to-N)
-    Room *-- PlaybackState : maintains state
-    SocketHandler ..> RoomManager : delegates logic to
-    RoomRepository ..> Room : populates state for
+flowchart TD
+  Mount["Mount browser shell"] --> Auth{"Saved sign-in token?"}
+  Auth -->|No| Login["Sign in and return to the requested page"]
+  Auth -->|Yes| Me["GET /auth/me"]
+  Me -->|Rejected session| Login
+  Me -->|Network failure| Retry["Keep token and offer retry"]
+  Me -->|Signed in| Device{"Device needs a name?"}
+  Device -->|Yes| Name["Load trusted devices and show setup"]
+  Name -->|Setup complete| Prefs
+  Device -->|No| Prefs["Fetch music catalog and feed together"]
+  Prefs -->|New profile| Setup["Choose interests or skip"]
+  Prefs -->|Initial load failed| Choice["Retry or continue for this session"]
+  Choice -->|Retry| Prefs
+  Choice -->|Continue| Route
+  Setup --> Route
+  Prefs -->|Returning listener| Route{"Requested page"}
+  Route -->|Hub| Hub["Load owned and online room lists separately"]
+  Route -->|Profile| Profile["Load devices and YouTube status together"]
+  Route -->|Default room| Default["POST /rooms/default"]
+  Default -->|Replace URL with room ID| Room["Open room by ID"]
+  Route -->|Direct link| Room
 ```
 
----
+[AuthContext](../dev/frontend/context/AuthContext.tsx) checks the saved token after mount. The [music preferences gate](../dev/frontend/components/recommendations/MusicPreferencesProvider.tsx) normally waits for both `/recommendations/catalog` and `/recommendations/feed`. While device naming is required, the gate passes children through and postpones the preference requests. The route can therefore mount behind device setup. A direct room link skips both the hub and default-room lookup.
 
-## 3. Sequence Diagram (Real-Time Sync & Playback Flow)
+[LoadingProvider](../dev/frontend/context/LoadingContext.tsx) renders one shared overlay above mounted content. The highest active priority wins. Ties favor the most recently registered task. Updating a task preserves its original order. Clearing it reveals the next pending task.
 
-This diagram shows the current client-authoritative clock estimation and playback flow. The server distributes room state and answers clock pings; it does not calculate client drift or issue correction commands.
+| Priority | Task key | What the user sees | When it clears |
+| ---: | --- | --- | --- |
+| 8 | `room:<id>` | Connecting, loading the room or awaiting approval | A snapshot is available, or denial, missing room or timeout takes over |
+| 6 | `default-room` | Opening the persistent room | Navigation unmounts the director or lookup fails and offers retry |
+| 5 | `session` | Restoring sign-in or preparing the device | Session check and any required device list fetch finish |
+| 4 | `profile` | Opening the profile | Device and YouTube status requests settle for the signed-in user |
+
+These numbers select a **visual overlay**. They do not assign HTTP priority. The root [route fallback](../dev/frontend/app/loading.tsx) returns `null`. Music onboarding renders its own loading page. Hub lists, search skeletons, playlist spinners, track progress and the reconnect banner belong to their respective views.
+
+### Room fetching and playback readiness
+
+[useRoom](../dev/frontend/hooks/useRoom.ts) starts the room lookup alongside the socket connection. On connection, joining the room and measuring clock offset can proceed independently. The HTTP paths below use backend route names. In the browser, [the REST client](../dev/frontend/lib/api.ts) sends them through the same-origin `/api` proxy.
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    actor H as Host Device
-    actor P as Participant Device
-    participant S as SyncBeats Backend
-    participant DB as Prisma DB
-
-    note over H,S: On join, each client estimates server-minus-client clock offset independently.
-    loop NTP burst and periodic resync
-        H->>S: sync:ping { t0, seq }
-        S-->>H: sync:pong { t0, t1, t2, seq }
-        note over H: t3 is reconstructed from t0 plus performance.now elapsed time.
-        note over H: offset = ((t1−t0)+(t2−t3))/2; RTT = (t3−t0)−(t2−t1)
-        P->>S: sync:ping { t0, seq }
-        S-->>P: sync:pong { t0, t1, t2, seq }
+  participant UI as Room page
+  participant API as HTTP API
+  participant WS as Socket.IO
+  participant Player as Browser audio
+  par Initial room details
+    UI->>API: GET /rooms/:id
+    API-->>UI: Live details or persisted room state
+    opt Same connection generation and no snapshot yet
+      UI->>UI: Show provisional room and start track preparation if present
     end
-
-    H->>S: playback:play / playback:seek
-    S->>S: Readiness gate, update room timeline, choose future atEpoch
-    S-->>H: playback:schedule { atEpoch, startEpoch, fromPosition }
-    S-->>P: playback:schedule { atEpoch, startEpoch, fromPosition }
-    Note over H,P: Each AudioContext schedules locally against its offset-adjusted server epoch and compensates output latency.
-
-    loop Foreground drift check (adaptive 250–1000 ms)
-        H->>H: Compare expected render position with Web Audio position
-        P->>P: Compare expected render position with Web Audio position
-        alt Error within device threshold
-            H->>H: Keep rate at 1.0; no correction
-        else Larger error
-            H->>H: Brief gain crossfade, then seek to the shared timeline
-        end
+  and Live membership
+    UI->>WS: Connect or reuse socket, then room:join
+    opt Private room requires approval
+      WS-->>UI: room:joinPendingApproval
     end
+    WS-->>UI: room:snapshot after admission
+    UI->>UI: Reconcile queue and participants, enable shared controls
+  and Clock measurement
+    UI->>WS: sync:ping burst after connection
+    WS-->>UI: Matched sync:pong replies
+    UI->>UI: Estimate server clock offset
+  end
+  opt Room has a current track
+    UI->>Player: Reconcile the current track with prepared audio
+    Player-->>UI: Current track decoded or already ready
+    UI->>WS: room:clientReady after joining
+    WS-->>UI: Playback schedule or existing playing timeline
+    UI->>Player: Use shared epoch once clock and audio are usable
+  end
 ```
 
----
+The diagram shows a successful join. HTTP failure leaves the socket path available. A late HTTP result cannot overwrite an accepted socket snapshot. An already-playing room can deliver its timeline **before** decoding finishes. The player retains the original epoch and catches up when ready. Browser audio unlock may still require a gesture.
 
-## 4. Entity-Relationship (ER) Diagram (Database Schema)
+[Join retries](../dev/frontend/lib/roomJoinRetry.ts) run immediately, then after 6 and 12 seconds if still needed. A snapshot, pending approval, denial or missing room stops retries. The [room page](../dev/frontend/app/%28session%29/room/%5Bid%5D/page.tsx) times out after 20 seconds in the connecting state once authentication finishes. Waiting for the host is outside that timer. Reconnecting keeps the previous view visible and rechecks membership, clock and track readiness.
 
-This physical database model maps out our PostgreSQL database schemas, showing how users, unique hardware devices, active rooms, room members, and the persistent media queues are stored and interconnected.
+### Which audio bytes load first
+
+```mermaid
+flowchart TD
+  Current["Current online track"] --> Resolve["Resolve a lazy track ID if needed"]
+  Resolve --> Match{"Matching download already running?"}
+  Match -->|Yes| Adopt["Share the in-flight download"]
+  Match -->|No| Cache{"Reusable bytes in memory?"}
+  Cache -->|Yes| Decode["Decode current audio in Web Audio"]
+  Cache -->|No| URL["Request fresh CDN URL"]
+  URL --> Fetch["Fetch compressed bytes directly from CDN"]
+  Fetch -->|Success| Decode
+  Fetch -->|Initial yt-dlp URL rejected| Alternate["Resolve alternate CDN once"]
+  Alternate -->|Download succeeds| Decode
+  Adopt --> Decode
+  Decode --> Ready["Current track ready"]
+  Ready --> Play["Report readiness when joined"]
+  Ready --> Next{"Eligible next track?"}
+  Next -->|Yes| Delay["Estimate when to start from time left and download speed"]
+  Delay --> Prefetch["Prefetch one compressed track"]
+  Prefetch -->|Becomes current| Reuse["Reuse bytes or adopt the running job"]
+  Prefetch -->|Queue changes| Stop["Cancel obsolete speculation"]
+```
+
+[The player](../dev/frontend/hooks/useAudioPlayer.ts) and [download coordinator](../dev/frontend/lib/trackDownload.ts) prioritize the current track. A track change cancels obsolete work while preserving jobs with active playback consumers. [Next-track prefetch](../dev/frontend/hooks/useTrackPrefetcher.ts) waits for the current track to be ready. Its [timing policy](../dev/frontend/lib/prefetchPolicy.ts) estimates transfer time from bytes and throughput, adds 22 seconds of preparation margin and another 8 seconds for a lazy lookup. Failed prefetch leaves foreground loading available. See [audio delivery](AUDIO_DELIVERY.md) for local file and legacy peer transfers.
+
+### Independent fetches and refreshes
+
+| View | Trigger and request order | User-visible behavior |
+| --- | --- | --- |
+| [Hub](../dev/frontend/app/%28session%29/hub/page.tsx) | Start `/rooms/mine` and `/rooms/online` together. Refresh online rooms every 20 seconds. | Each list has its own loading and error state. Code entry stays available. |
+| [Search](../dev/frontend/components/room/SearchTab.tsx) | Wait 300 ms for video suggestions or 200 ms for playlist text search. Submitting a song query starts saved and provider searches together. | Show the first nonempty result set, then append the other source. Edits cancel obsolete requests. |
+| [Library](../dev/frontend/hooks/useAccountRevalidation.ts) | Fetch account summaries on open and revalidate on relevant account changes or return to the view. Fetch selected playlist details separately. YouTube library import starts on demand. | Library and track-list indicators stay inside the panel. A stale selection cannot replace the current one. |
+| [Connection](../dev/frontend/context/ConnectionContext.tsx) | Monitor connectivity and probe `/api/health` when needed. Normal checks are throttled to one per three seconds with a six-second deadline. | Reachability is independent of room admission and media readiness. |
+
+For a slow launch, identify the last completed milestone in the Network panel. Compare session and preference requests, room HTTP response, socket snapshot, clock burst, CDN transfer, decode and schedule arrival separately. Use the [timing guide](PERFORMANCE.md#diagnose-slow-requests) to isolate server time.
+
+## Search and media
+
+```mermaid
+sequenceDiagram
+  participant UI as SearchTab
+  participant API as Express
+  participant DB as PostgreSQL
+  participant YT as Video provider
+  par Saved songs
+    UI->>API: GET /search/songs?q=...
+    alt Cache miss
+      API->>DB: ILIKE title or artist, resolved records only
+      DB-->>API: Up to ten song summaries
+    end
+    API-->>UI: Render saved songs when available
+  and Provider results
+    UI->>API: GET /rooms/:id/youtube-search
+    API->>DB: Check room exists and has not ended
+    API->>YT: Share identical pending searches
+    YT-->>API: Video metadata
+    API-->>UI: Render provider results if query is current
+  end
+  opt Playlist mode
+    UI->>API: GET /spotify/search?q=...
+    API->>DB: Match saved playlists and count tracks
+    API-->>UI: Up to eight summaries
+  end
+```
+
+The playlist search route reads the shared local playlist catalog, including owner names. It has no per-user filter. Review visibility and authorization before hosting private libraries. Personal library endpoints have a separate contract. A result provides metadata. Playback resolves a fresh HTTPS URL through `/rooms/:id/yt-resolve?format=json&videoId=...` and fetches audio directly from the CDN. Local file sharing uses a separate socket chunk relay.
+
+| Data | Where it lives | Freshness and limits |
+| --- | --- | --- |
+| Resolved song summaries | Per-server LRU in [catalogSearch.ts](../dev/syncbeats-server/src/services/catalogSearch.ts) | Exact trimmed terms, 30 seconds, 256 entries, 32 KiB serialized per entry. Empty results and failures are uncached. Up to 64 distinct pending lookups. |
+| Playlist results | PostgreSQL | Read on demand with counts. Renames and deletions need no cache invalidation. |
+| Interactive video search | [videoSearch.ts](../dev/syncbeats-server/src/services/videoSearch.ts) | Up to 12 distinct concurrent searches. Identical calls share work. Eight-second response deadline. The library cannot abort underlying I/O, so the slot remains occupied until settlement. |
+| Signed audio URLs | Fresh resolver response | No storage or reuse by the resolver. |
+| Compressed catalog audio | Browser RAM | Up to two tracks and 64 MiB in the reusable cache. Current decoded audio is separate. |
+| Live rooms | Node.js memory | Durable playback and queue checkpoints in PostgreSQL. On restart a restored track starts paused. |
+| Lyrics | Next.js lyrics handler | Requests one-hour revalidation from Next for provider results. |
+
+## Room control and persistence
+
+```mermaid
+sequenceDiagram
+  participant A as Browser A
+  participant R as Room authority
+  participant B as Browser B
+  participant PG as PostgreSQL
+  A->>R: room:join
+  R->>PG: Validate room and hydrate on cold start
+  R-->>A: room:snapshot
+  B->>R: room:join
+  R-->>B: room:snapshot
+  loop Independent clock bursts on each device
+    A->>R: sync:ping (t0, seq)
+    R-->>A: sync:pong (t0, t1, t2, seq)
+  end
+  A->>R: playback:play
+  opt Waiting for decode
+    A->>R: room:clientReady
+    B->>R: room:clientReady
+  end
+  R-->>A: playback:schedule
+  R-->>B: Same playback instance and epoch
+  R-->>A: room:stateChanged
+  R-->>B: room:stateChanged
+  R->>PG: Coalesced durable checkpoint
+```
+
+The readiness gate skips waiting when everyone is ready or blocked. Otherwise play waits up to ten seconds. Each browser translates the shared epoch to its local audio clock. Late clients catch up to the timeline. Polling is available if WebSocket fails. Reconnects rejoin, refresh the clock, reconcile a snapshot and report readiness for an already decoded track.
+
+[RoomPersistence](../dev/syncbeats-server/src/core/RoomPersistence.ts) normally coalesces updates for one second, serializes writes per room and flushes on selected transitions and graceful shutdown. A crash can lose unflushed changes. Full snapshots include queue metadata, so large queues and many listeners still need load testing.
+
+## Durable data model
 
 ```mermaid
 erDiagram
-    USER ||--o{ DEVICE : "registers"
-    USER ||--o{ ROOM : "hosts"
-    USER ||--o{ ROOM_PARTICIPANT : "joins"
-    USER ||--o{ ROOM_QUEUE_ITEM : "uploads"
-    
-    ROOM ||--o{ ROOM_PARTICIPANT : "contains"
-    ROOM ||--o{ ROOM_QUEUE_ITEM : "queues"
-
-    USER {
-        string id PK "cuid()"
-        string name "User profile display name"
-        string email UK "Unique user registration email"
-        string password_hash "Encrypted local password"
-        string auth_provider "LOCAL | GOOGLE"
-        string google_id UK "Nullable Google OAuth ID"
-        datetime email_verified_at "Verification timestamp"
-        string email_verification_token_hash "Hash for email link verification"
-        datetime email_verification_expires_at "Token lifetime"
-        string password_reset_token_hash "Hash for password recovery"
-        datetime password_reset_expires_at "Reset token lifetime"
-        datetime last_login_at "Activity tracking timestamp"
-        datetime created_at "User sign up date"
-        datetime updated_at "Profile last update date"
-    }
-
-    DEVICE {
-        string id PK "cuid()"
-        string user_id FK "References USER.id (Cascade)"
-        string device_key "Unique hardware browser hash"
-        string name "Custom device name (e.g. 'Abhinay's iPhone')"
-        string user_agent "Client system information string"
-        datetime created_at "First device registry date"
-        datetime updated_at "Device state modification date"
-        datetime last_seen_at "Last active heartbeat timestamp"
-    }
-
-    ROOM {
-        string id PK "Random alphanumeric code (e.g. '290051')"
-        string host_id FK "References USER.id (Cascade)"
-        string track_url "Current active playing asset path"
-        string playback_state "IDLE | PLAYING | PAUSED"
-        bigint position_ms "Playback offset tracker"
-        datetime created_at "Creation timestamp"
-        datetime ended_at "Session termination date"
-    }
-
-    ROOM_QUEUE_ITEM {
-        string id PK "cuid()"
-        string room_id FK "References ROOM.id (Cascade)"
-        string uploader_user_id FK "References USER.id (Cascade)"
-        string track_url "S3 Bucket asset URL"
-        string title "Display name of track"
-        string file_name "Unique sanitised file name"
-        string mime_type "e.g. audio/mpeg, audio/mp4"
-        bigint size_bytes "Track size on disk / cloud"
-        int queue_index "Queue sequence ordering"
-        boolean is_current "Tracks active playing queue item"
-        datetime created_at "Enqueue date"
-    }
-
-    ROOM_PARTICIPANT {
-        string room_id PK, FK "References ROOM.id"
-        string user_id PK, FK "References USER.id"
-        string socket_id "Active WebSocket ID"
-        string display_name "Join display name"
-        datetime joined_at "Join timestamp"
-        datetime left_at "Session exit timestamp"
-    }
+  User ||--o{ Device : registers
+  User ||--o{ Room : hosts
+  User ||--o{ RoomParticipant : joins
+  Room ||--o{ RoomParticipant : records
+  Room ||--o{ RoomInvite : has
+  User ||--o{ Playlist : owns
+  Playlist ||--o{ PlaylistTrack : contains
+  Song o|--o{ PlaylistTrack : resolves
+  User ||--o{ ListenHistory : logs
+  Song o|--o{ ListenHistory : identifies
+  User ||--o{ SearchHistory : searches
+  User ||--o| MusicTasteProfile : configures
+  User ||--o{ RecommendationEvent : generates
+  Room {
+    string id PK
+    string hostId FK
+    string trackUrl
+    string playbackState
+    bigint positionMs
+    json queue
+  }
 ```
 
----
-
-## 5. Component & Deployment Diagram (Infrastructure & Network Layers)
-
-This deployment model maps the physical deployment on our Ubuntu AWS EC2 server, Docker containerization, reverse proxying, rest API channels, real-time message broadcasting, database, and AWS Cloud storage.
-
-```mermaid
-graph TB
-    %% Styling
-    classDef client fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px,color:#1b5e20;
-    classDef proxy fill:#efebe9,stroke:#4e342e,stroke-width:2px,color:#3e2723;
-    classDef container fill:#e0f7fa,stroke:#00838f,stroke-width:2px,color:#006064;
-    classDef datastore fill:#fff3e0,stroke:#ef6c00,stroke-width:2px,color:#e65100;
-    classDef cloud fill:#f3e5f5,stroke:#6a1b9a,stroke-width:2px,color:#4a148c;
-
-    %% Client Tier
-    subgraph ClientTier ["Client Browser / Mobile App Tier"]
-        UI["Next.js Web Frontend\n(React components & UI state)"]:::client
-        AudioEngine["HTML5 Audio Engine\n(Playback Controller)"]:::client
-        WSClient["socket.io-client\n(Drift reporting & control)"]:::client
-    end
-
-    %% Network & Reverse Proxy Tier
-    subgraph NetworkTier ["Gateway & Network Tier"]
-        DNS["DNS Routing\n(dev.syncbeats.app)"]:::proxy
-        Nginx["Nginx Reverse Proxy\n(SSL Termination & gzip)"]:::proxy
-    end
-
-    %% Application Server Tier (EC2 VM Containerized Environment)
-    subgraph EC2Server ["AWS EC2 Instance (Ubuntu VM Stack)"]
-        subgraph AppDockerNet ["Docker Virtual Bridge Network"]
-            
-            subgraph FrontendContainer ["Docker: sync-beats-frontend"]
-                NextNode["Next.js Node Server\n(SSR & Static files)"]:::container
-            end
-
-            subgraph ServerContainer ["Docker: sync-beats-server"]
-                ExpressApp["Express.js Server\n(REST API Routing)"]:::container
-                SocketServer["Socket.io WS Server\n(Time synchronisation)"]:::container
-                YtdlApp["yt-dlp Binary\n(CLI downloader)"]:::container
-                FfmpegApp["ffmpeg Utility\n(Audio transcoding)"]:::container
-            end
-
-            subgraph DBContainer ["Docker: sync-beats-postgres"]
-                PostgresDB["PostgreSQL 16 Engine\n(Relational Database)"]:::datastore
-            end
-        end
-        LocalBuffer["/app/uploads/ Buffer\n(Ephemeral storage)"]:::datastore
-    end
-
-    %% External Systems / Cloud Storage Tier
-    subgraph CloudTier ["External Services & Cloud Infrastructure"]
-        S3Storage["AWS S3 Asset Bucket\n(Audio Storage CDN)"]:::cloud
-        GoogleOAuth["Google Identity Services\n(OAuth 2.0 Auth API)"]:::cloud
-        YTDN["YouTube Video CDNs\n(Direct Play beta streams)"]:::cloud
-    end
-
-    %% Traffic and Communications Flow
-    UI -->|HTTPS: Next.js SSR| DNS
-    WSClient -->|WS Protocol: Port 4001| DNS
-    DNS --> Nginx
-    
-    %% Nginx proxying
-    Nginx -->|Reverse proxy port 3000| NextNode
-    Nginx -->|Reverse proxy port 4001| ExpressApp
-    Nginx -->|Reverse proxy port 4001| SocketServer
-
-    %% Server Internal workings
-    ExpressApp -.->|Internal exec| YtdlApp
-    YtdlApp -->|Transcodes with| FfmpegApp
-    FfmpegApp -->|Writes mp3 temp| LocalBuffer
-    ExpressApp -->|Uploads mp3| S3Storage
-    ExpressApp -->|Queries data via Prisma| PostgresDB
-    SocketServer -->|Time Sync calculations| AudioEngine
-
-    %% External connections
-    UI -->|Redirect OAuth| GoogleOAuth
-    AudioEngine -->|Direct stream fallback| YTDN
-    AudioEngine -->|Stream secure files| S3Storage
-
-```
+The [server schema](../dev/syncbeats-server/prisma/schema.prisma) and migrations define the database. The visualizer has its own copy for its Docker build. Queue JSON contains items, order, current ID, shuffle and repeat state. Live socket membership is more granular than the room-participant table keyed by room and user. Legacy `cached_tracks.s3_url` remains in the schema for compatibility. Catalog playback has no S3, CloudFront or server audio-file dependency.

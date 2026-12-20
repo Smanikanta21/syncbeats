@@ -426,7 +426,13 @@ export default function ProfilePage() {
             )}
 
             {activeTab === 'appearance' && (
-              <motion.div key="appearance" initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -15 }} className="w-full flex flex-col min-h-150">
+              <motion.div
+                key="appearance"
+                initial={{ opacity: 0, y: 15 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -15 }}
+                className="w-full flex flex-col min-h-150"
+              >
                 <SettingsPanel isEmbedded={true} onlyVisuals={true} />
               </motion.div>
             )}

@@ -47,13 +47,13 @@ export const registerLimiter = rateLimit({
 
 // ── Room / media endpoints ───────────────────────────────────────────────────
 
-/** yt-proxy — 15 streams per minute per IP (heavy resource usage) */
-export const ytProxyLimiter = rateLimit({
+/** CDN URL resolution — bounds upstream provider requests per IP. */
+export const audioResolveLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: isProd ? 15 : 500,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many stream requests. Please slow down.' },
+  message: { error: 'Too many song URL requests. Please try again shortly.' },
 });
 
 /** youtube-search + youtube-suggest — 30 per minute per IP */
@@ -84,4 +84,13 @@ export const feedbackLimiter = rateLimit({
   legacyHeaders: false,
   // No message — frontend shows loading/shimmer, not an error message
   skip: () => false,
+});
+
+// Local search has a separate budget from external provider requests.
+export const catalogLimiter = rateLimit({
+  windowMs: 60_000,
+  max: isProd ? 180 : 1000,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many catalog searches. Please slow down.' },
 });

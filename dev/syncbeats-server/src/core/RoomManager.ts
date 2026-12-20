@@ -77,8 +77,5 @@ export class RoomManager extends EventEmitter {
     room.on('schedule', (payload) => this.emit('playback:schedule', { roomId: room.roomId, ...payload }));
     room.on('pause', (payload) => this.emit('playback:pause', { roomId: room.roomId, ...payload }));
     room.on('needAutoplay', (payload) => this.emit('room:needAutoplay', payload));
-    room.on('empty', () => {
-      console.log(`[RoomManager] Room ${room.roomId} is now empty`);
-    });
   }
 }

@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useRef, useEffect, useMemo, ReactNode } from "react";
 import { useAudio } from "./AudioContext";
+import { usePageVisible } from '../hooks/usePageVisible';
 
 // We'll store the visualizer data in a mutable ref to avoid React re-renders on every frame.
 // Components will use requestAnimationFrame to read from this ref and update their own DOM/Canvas.
@@ -20,6 +21,7 @@ const VisualizerContext = createContext<{
 
 export function VisualizerProvider({ children }: { children: ReactNode }) {
   const { getRawAudioData, isPlaying, hasTrack } = useAudio();
+  const pageVisible = usePageVisible();
   const reqRef = useRef<number>(0);
 
   const dataRef = useRef<VisualizerData>({
@@ -38,7 +40,15 @@ export function VisualizerProvider({ children }: { children: ReactNode }) {
   }, [hasTrack, isPlaying]);
 
   useEffect(() => {
-    const updateLoop = () => {
+    if (!isPlaying || !hasTrack || !pageVisible) {
+      dataRef.current.rawAudioData = null;
+      dataRef.current.bassEnergy = dataRef.current.midEnergy = dataRef.current.trebleEnergy = 0;
+      return;
+    }
+    let lastFrame = 0;
+    const updateLoop = (now: number) => {
+      if (now - lastFrame < 1000 / 30 - 0.5) { reqRef.current = requestAnimationFrame(updateLoop); return; }
+      lastFrame = now;
       const data = getRawAudioData ? getRawAudioData() : null;
       dataRef.current.rawAudioData = data;
 
@@ -70,7 +80,7 @@ export function VisualizerProvider({ children }: { children: ReactNode }) {
     return () => {
       if (reqRef.current) cancelAnimationFrame(reqRef.current);
     };
-  }, [getRawAudioData, isPlaying]);
+  }, [getRawAudioData, isPlaying, hasTrack, pageVisible]);
 
   // Memoised because `dataRef` is a stable ref and the context value must be
   // stable too. As a bare `{{ dataRef }}` literal this allocated a new object on

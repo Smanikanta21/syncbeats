@@ -40,11 +40,6 @@ export function roomCodeError(code: unknown): string | null {
   return null;
 }
 
-/** Plain-English version of the failures this server produces, safe for users to see. */
-export function humanizeError(err: any): string {
-  return explainError(err).userFacingMessage;
-}
-
 /** Deliberate 4xx: the message is already human, send it as-is. */
 export function fail(res: Response, status: number, message: string): void {
   res.status(status).json({ error: message });

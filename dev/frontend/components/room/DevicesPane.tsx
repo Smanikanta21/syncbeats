@@ -6,7 +6,9 @@ import {
   Volume2, VolumeX, Loader2, Activity, UserPlus, ChevronDown, Radio, Speaker
 } from "lucide-react";
 import type { Participant } from "../../lib/types";
-import { devicesApi, type Device, getDeviceId } from "../../lib/api";
+import { devicesApi, type Device, getDeviceId, getAuthToken } from "../../lib/api";
+import { useAuth } from '../../context/AuthContext';
+import { useAccountRevalidation } from '../../hooks/useAccountRevalidation';
 import { getSocket } from "../../lib/socket";
 import { cn } from "../../lib/utils";
 import { getDeviceIcon, parseParticipantNames } from "../../lib/deviceNaming";
@@ -400,7 +402,7 @@ function ParticipantRow({
               {/* Stats grid */}
               <div className="grid grid-cols-2 gap-1.5">
                 <div className="rounded-xl bg-foreground/4 px-2.5 py-1.5">
-                  <div className="text-[9px] text-foreground/30 font-bold mb-0.5">Latency</div>
+                  <div className="text-[9px] text-foreground/30 font-bold mb-0.5">RTT</div>
                   <div className="text-xs font-black" style={{ color: latencyColor(lat) }}>{lat}ms</div>
                 </div>
                 <div className="rounded-xl bg-foreground/4 px-2.5 py-1.5">
@@ -452,14 +454,11 @@ export function DevicesPane({
   localOnlyMode = false, onToggleLocalOnlyMode,
 }: DevicesPaneProps) {
   const [accountDevices, setAccountDevices] = useState<Device[]>([]);
-
-  useEffect(() => {
-    devicesApi.mine()
-      .then(({ devices }) => {
-        setAccountDevices(devices.filter(d => !d.device_key.startsWith('NATIVE-')));
-      })
-      .catch(() => {});
-  }, []);
+  const { user, token } = useAuth();
+  useAccountRevalidation(user?.id, ['devices'], async () => {
+    const { devices } = await devicesApi.mine();
+    if (token && getAuthToken() === token) setAccountDevices(devices.filter(d => !d.device_key.startsWith('NATIVE-')));
+  });
 
   const handleRenameDevice = async (id: string, name: string) => {
     try {

@@ -6,14 +6,14 @@ const { localAudioSource } = loadTypeScript('lib/audioSource.ts');
 
 test('development audio follows the website proxy when a saved laptop address changes', () => {
   for (const host of ['10.7.17.157', '192.168.1.14', '172.16.2.3', 'localhost', '127.0.0.1', '[::1]']) {
-    assert.equal(localAudioSource(`http://${host}:4000/files/test.mp3?version=2`, true), '/api/files/test.mp3?version=2');
+    assert.equal(localAudioSource(`http://${host}:4000/rooms/123456/yt-resolve?videoId=abcdefghijk&format=json`, true), '/api/rooms/123456/yt-resolve?videoId=abcdefghijk&format=json');
   }
   assert.equal(localAudioSource('http://10.7.17.157:4000/search/youtube/download?videoId=abc', true), '/api/search/youtube/download?videoId=abc');
   assert.equal(localAudioSource('http://10.7.17.157:4000/rooms/123456/yt-proxy?videoId=abc', true), '/api/rooms/123456/yt-proxy?videoId=abc');
 });
 
 test('external CDN URLs and production sources retain their original URL', () => {
-  for (const source of ['https://r1.googlevideo.com/videoplayback?signature=example', 'https://cdn.example.com/files/audio.mp3', 'http://10.7.17.157:4000/auth/me', '/files/audio.mp3', '/api/files/audio.mp3', 'youtube:abc']) {
+  for (const source of ['https://r1.googlevideo.com/videoplayback?signature=example', 'https://cdn.example.com/files/audio.mp3', 'http://10.7.17.157:4000/auth/me', 'http://10.7.17.157:4000/files/audio.mp3', '/files/audio.mp3', '/api/files/audio.mp3', 'youtube:abc']) {
     assert.equal(localAudioSource(source, true), source);
   }
   const source = 'http://10.7.17.157:4000/files/audio.mp3';

@@ -3,6 +3,7 @@ import assert from 'assert';
 import { Room } from './Room';
 import { PlaybackState } from './PlaybackState';
 import { RoomQueue, trackKey } from './RoomQueue';
+import { playbackLeadMs } from './PlaybackTiming';
 
 function roomWithTracks() {
   const room = new Room('123456');
@@ -16,6 +17,26 @@ function ready(room: Room) {
 }
 
 export function testPlayback(): void {
+  assert.equal(playbackLeadMs([]), 800);
+  assert.equal(playbackLeadMs([{ latency: 315, jitter: 45 }]), 800);
+  assert.equal(playbackLeadMs([{ latency: 1100, jitter: 100 }]), 1500);
+  assert.equal(playbackLeadMs([{ latency: 4500, jitter: 500 }]), 2500);
+  assert.equal(playbackLeadMs([{ latency: NaN, jitter: Infinity }]), 800);
+  const timingRoom = roomWithTracks();
+  ready(timingRoom);
+  timingRoom.updateParticipantStats('a', 1100, 100);
+  timingRoom.play('a');
+  const playEpoch = timingRoom.snapshot().startEpoch!;
+  assert.ok(playEpoch - Date.now() >= 1490);
+  timingRoom.seek('a', 1000);
+  assert.ok(timingRoom.snapshot().startEpoch! + 1000 - Date.now() >= 1490);
+  assert.equal(timingRoom.snapshot().position, 1000);
+  timingRoom.pause('a');
+  assert.equal(timingRoom.snapshot().pauseOffset, 1);
+  timingRoom.play('a');
+  assert.equal(timingRoom.computeCurrentPosition(), 1000);
+  assert.equal(timingRoom.updateParticipantStats('unknown', 10, 5), false);
+  assert.equal(timingRoom.updateParticipantStats('a', -1, 5), false);
   assert.equal(trackDuration(218.25), 218.25);
   for (const value of [undefined, null, '218', NaN, Infinity, -1, 0, 86401]) assert.equal(trackDuration(value), undefined);
 
@@ -29,6 +50,7 @@ export function testPlayback(): void {
   ready(room);
   assert.equal(schedules.length, 1);
   const first = room.snapshot();
+  assert.deepStrictEqual(first.spatial, [], 'clients expect a spatial array while spatial audio is disabled');
   room.addTracks([{ trackUrl: 'youtube:ddddddddddd', title: 'Fourth' }], 'b');
   room.moveInQueue(room.getQueue()[3].id, 2);
   assert.equal(schedules.length, 1, 'editing upcoming tracks must not reschedule playback');
@@ -136,20 +158,27 @@ export function testPlayback(): void {
   assert.notEqual(exhausted.snapshot().playbackInstanceId, finishedID);
   const slow = roomWithTracks();
   ready(slow);
-  slow.setSyncQuality('stranger', 2000, 500);
-  let before = Date.now(); slow.play('a');
-  assert.ok((slow.snapshot().startEpoch! + (slow.snapshot().pauseOffset ?? 0) * 1000) - before >= 150 && (slow.snapshot().startEpoch! + (slow.snapshot().pauseOffset ?? 0) * 1000) - before < 160, 'unknown devices cannot inflate scheduling lead');
-  slow.pause('a'); slow.setSyncQuality('b', 220, 15);
-  before = Date.now(); slow.play('a');
-  assert.ok((slow.snapshot().startEpoch! + (slow.snapshot().pauseOffset ?? 0) * 1000) - before >= 275 && (slow.snapshot().startEpoch! + (slow.snapshot().pauseOffset ?? 0) * 1000) - before < 285, 'high RTT receives a shared future start');
-  before = Date.now(); slow.seek('a', 4000);
-  assert.ok(slow.snapshot().startEpoch! + 4000 - before >= 275, 'seek uses the same adaptive lead');
-  slow.setSyncQuality('b', Infinity, 0); slow.setSyncQuality('b', -1, 0);
-  slow.pause('a'); slow.setSyncQuality('b', 10_000, 10_000);
-  before = Date.now(); slow.play('a');
-  assert.ok((slow.snapshot().startEpoch! + (slow.snapshot().pauseOffset ?? 0) * 1000) - before <= 1510 && (slow.snapshot().startEpoch! + (slow.snapshot().pauseOffset ?? 0) * 1000) - before >= 1500, 'lead is bounded even with extreme input');
-  slow.pause('a'); slow.removeParticipant('b');
-  before = Date.now(); slow.play('a');
-  assert.ok((slow.snapshot().startEpoch! + (slow.snapshot().pauseOffset ?? 0) * 1000) - before < 160, 'departed devices no longer add delay');
+  const assertLead = (expected: number, command: () => void) => {
+    const before = Date.now();
+    command();
+    const snapshot = slow.snapshot();
+    const scheduled = snapshot.startEpoch! + (snapshot.pauseOffset ?? 0) * 1000;
+    assert.ok(scheduled >= before + expected && scheduled <= Date.now() + expected);
+  };
+  assert.equal(slow.updateParticipantStats('stranger', 2000, 500), false);
+  assertLead(800, () => slow.play('a'));
+  slow.pause('a');
+  assert.equal(slow.updateParticipantStats('b', 900, 15), true);
+  assertLead(1130, () => slow.play('a'));
+  assertLead(1130, () => slow.seek('a', 4000));
+  assert.equal(slow.updateParticipantStats('b', Infinity, 0), false);
+  assert.equal(slow.updateParticipantStats('b', -1, 0), false);
+  assert.equal(slow.updateParticipantStats('b', 10_000, 10_000), false);
+  slow.pause('a');
+  assert.equal(slow.updateParticipantStats('b', 5000, 1000), true);
+  assertLead(2500, () => slow.play('a'));
+  slow.pause('a');
+  slow.removeParticipant('b');
+  assertLead(800, () => slow.play('a'));
   console.log('Room playback: recovery, readiness, completion, repeat, shuffle, replay, metadata and adaptive scheduling checks passed');
 }

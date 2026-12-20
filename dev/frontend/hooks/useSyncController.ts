@@ -236,7 +236,7 @@ export class SyncController {
     if (this._intent.state !== 'playing' || this._intent.startEpoch == null) {
       return this._intent.pauseOffset;
     }
-    return Math.max(0, (this.getServerNow() - this._intent.startEpoch) / 1000);
+    return Math.max(this._intent.pauseOffset, (this.getServerNow() - this._intent.startEpoch) / 1000);
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -308,6 +308,7 @@ export class SyncController {
       this._intent = {
         ...this._intent,
         startEpoch: nowServer - positionSec * 1000,
+        pauseOffset: positionSec,
         gen: this._intent.gen + 1,
       };
     } else {

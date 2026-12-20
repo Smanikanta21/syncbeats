@@ -7,7 +7,7 @@ import "./globals.css";
 import { AuthProvider } from "../context/AuthContext";
 import { redirectNativeGoogleReturn } from "../lib/nativeGoogle";
 import { AudioProvider } from "../context/AudioContext";
-import { AppAtmosphereBoundary } from "../components/AppAtmosphereBoundary";
+import { AppAtmosphereBoundary } from '../components/AppAtmosphereBoundary';
 import { ThemeProvider } from "../context/ThemeProvider";
 import { PrivacyAnalytics } from "../components/PrivacyAnalytics";
 

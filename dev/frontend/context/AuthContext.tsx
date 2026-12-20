@@ -10,7 +10,8 @@ import {
 import { isNativeGoogleReturn } from "../lib/nativeGoogle";
 import { authApi, clearAuthToken, getAuthToken, setAuthToken, devicesApi, type Device, type User, ApiError } from "../lib/api";
 import { getSocket } from "../lib/socket";
-import { connectAccountUpdates } from "../lib/accountUpdates";
+import { useAccountSync } from '../hooks/useAccountSync';
+import { useAccountRevalidation } from '../hooks/useAccountRevalidation';
 
 interface AuthContextType {
   user:     User | null;
@@ -46,23 +47,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState<boolean>(true);
   const [sessionCheck, setSessionCheck] = useState(0);
 
-  useEffect(() => {
-    if (!token) return;
-    let active = true;
-    const stop = connectAccountUpdates(token, kind => {
-      if (kind === "profile" || kind === "all") {
-        authApi.me().then(updated => {
-          if (active) { setUser(updated.user); setEmailVerified(!!updated.user.email_verified_at); }
-        }).catch(() => {});
+  useAccountSync(token, user?.id);
+  useAccountRevalidation(user?.id, ['profile', 'settings', 'devices'], async () => {
+    const sessionToken = token;
+    try {
+      const current = await authApi.me();
+      if (!sessionToken || getAuthToken() !== sessionToken) return;
+      setUser(current.user);
+      setDevice(current.device);
+      setNeedsDeviceRename(current.needsDeviceRename);
+      setEmailVerified(!!current.user.email_verified_at);
+    } catch (error) {
+      if (getAuthToken() === sessionToken && error instanceof ApiError
+        && [401, 403, 404].includes(error.status ?? 0)) {
+        clearAuthToken();
+        setToken(null);
+        setUser(null);
+        setDevice(null);
       }
-      if (kind === "devices" || kind === "all") {
-        devicesApi.mine().then(({ devices }) => {
-          if (active) setDevice(current => devices.find(item => item.id === current?.id) ?? current);
-        }).catch(() => {});
-      }
-    });
-    return () => { active = false; stop(); };
-  }, [token]);
+      throw error;
+    }
+  }, { onOpen: false });
   const retrySession = useCallback(() => { setLoading(true); setSessionCheck(n => n + 1); }, []);
   const [serverError, setServerError] = useState<boolean>(false);
 

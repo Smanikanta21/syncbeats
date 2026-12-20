@@ -14,7 +14,7 @@ import { DevicesPane } from "./DevicesPane";
 import { RoomConnectionPanel } from "./RoomConnectionPanel";
 import { RoomSideRail } from "./RoomSideRail";
 import { AudioEQ } from "./AudioEQ";
-import { AmbientModeControl } from "./AmbientModeControl";
+import { AmbientModeControl } from './AmbientModeControl';
 import { RoomQueue } from "./RoomQueue";
 import { RoomChat } from "./RoomChat";
 import { RoomReactions } from "./RoomReactions";
@@ -28,7 +28,7 @@ import { MobileDrawerMenu } from "./MobileDrawerMenu";
 import type { RoomSnapshot, Participant } from "../../lib/types";
 import { roomsApi } from "../../lib/api";
 import { getSocket } from "../../lib/socket";
-import { QRCode } from 'react-qrcode-logo';
+import { RoomInviteSleeve } from './RoomInviteSleeve';
 import { QRScannerModal } from './QRScannerModal';
 
 interface RoomDashboardProps {
@@ -202,7 +202,7 @@ export function RoomDashboard({
   onRemoveTrack, onEnqueueLocalTrack, onReorderLocalQueue, onClearLocalQueue, onResetRoom,
 }: RoomDashboardProps) {
   const router = useRouter();
-  const { logout } = useAuth();
+  const { logout, user: accountUser } = useAuth();
   const { settings } = useSettings();
   const isSidebarRight = settings.sidebarPosition === "right";
   const [showVisualsPanel, setShowVisualsPanel] = useState(false);
@@ -214,6 +214,22 @@ export function RoomDashboard({
   const [jumpingTrackId, setJumpingTrackId] = useState<string | null>(null);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const [showQR, setShowQR] = useState(false);
+  const inviteTrigger = useRef<HTMLElement | null>(null);
+  function openRoomInvite() {
+    inviteTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setShowQR(true);
+  }
+  function closeRoomInvite() {
+    setShowQR(false);
+    const opener = inviteTrigger.current;
+    requestAnimationFrame(() => {
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      if (opener && opener !== document.body && document.activeElement === opener) return;
+      // The desktop rail can collapse and the mobile drawer unmounts its QR button.
+      const navigation = document.querySelectorAll<HTMLButtonElement>('button[aria-controls="room-side-panel"][aria-label="Connection"], button[aria-label="Open room menu"]');
+      Array.from(navigation).find(button => button.getClientRects().length > 0)?.focus({ preventScroll: true });
+    });
+  }
   const [showScanner, setShowScanner] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -429,7 +445,7 @@ export function RoomDashboard({
             <AmbientModeControl compact />
           </div>
           <GlassCard className="flex-1 min-h-0 p-4 flex flex-col" isPlaying={isPlaying}>
-            <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={audio.trackTitle} trackArtist={audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} />
+            <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={audio.trackTitle} trackArtist={audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} isPlaying={audio.isPlaying} />
           </GlassCard>
 
           {/* Desktop Playback Controls */}
@@ -498,9 +514,10 @@ export function RoomDashboard({
 
           <div className="flex-1 min-h-0 flex flex-col">
               {desktopRightTab === "connection" ? (
-              <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} localOnlyMode={localOnlyMode} onToggleLocalOnlyMode={onSetLocalOnlyMode} onTogglePrivate={handleTogglePrivate} onShowQR={() => setShowQR(true)} onScanQR={() => setShowScanner(true)} />
+              <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} localOnlyMode={localOnlyMode} onToggleLocalOnlyMode={onSetLocalOnlyMode} onTogglePrivate={handleTogglePrivate} onShowQR={openRoomInvite} onScanQR={() => setShowScanner(true)} />
             ) : desktopRightTab === "devices" ? (
               <DevicesPane
+                key={accountUser?.id ?? 'anonymous'}
                 participants={participants}
                 mySocketId={mySocketId}
                 hostId={hostId}
@@ -733,6 +750,7 @@ export function RoomDashboard({
               className="flex-1 min-h-0 px-2 flex flex-col">
               <GlassCard className="h-full p-3 flex flex-col min-h-0" isPlaying={isPlaying}>
                 <DevicesPane
+                  key={accountUser?.id ?? 'anonymous'}
                   participants={participants}
                   mySocketId={mySocketId}
                   hostId={hostId}
@@ -777,7 +795,7 @@ export function RoomDashboard({
               </GlassCard>
             </motion.div>
           )}
-          {mobileTab === "connection" && <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} localOnlyMode={localOnlyMode} onToggleLocalOnlyMode={onSetLocalOnlyMode} onTogglePrivate={handleTogglePrivate} onShowQR={() => setShowQR(true)} onScanQR={() => setShowScanner(true)} />}
+          {mobileTab === "connection" && <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} localOnlyMode={localOnlyMode} onToggleLocalOnlyMode={onSetLocalOnlyMode} onTogglePrivate={handleTogglePrivate} onShowQR={openRoomInvite} onScanQR={() => setShowScanner(true)} />}
 
           {mobileTab === "chat" && (
             <motion.div key="chat" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
@@ -799,7 +817,7 @@ export function RoomDashboard({
           onClose={() => setIsMobileNavOpen(false)}
           activeTab={mobileTab}
           onChangeTab={setMobileTab}
-          onShowQR={() => setShowQR(true)}
+          onShowQR={openRoomInvite}
           onScanQR={() => setShowScanner(true)}
           onCopyLink={async () => {
             if (copiedLink) return;
@@ -818,42 +836,7 @@ export function RoomDashboard({
         />
       </div>
 
-      {showQR && (
-        <div
-          className="fixed inset-0 z-9999 flex items-center justify-center bg-black/50 backdrop-blur-sm cursor-pointer"
-          onClick={() => setShowQR(false)}
-        >
-          <div className="glass-panel border border-foreground/10 p-8 rounded-4xl shadow-[0_0_50px_rgba(0,0,0,0.5)] text-center relative overflow-hidden" onClick={e => e.stopPropagation()}>
-            <div className="absolute inset-0 bg-linear-to-br from-foreground/5 to-transparent pointer-events-none" />
-
-            <h3 className="micro-label mb-6 relative z-10">Room QR code</h3>
-
-            <div className="flex justify-center items-center mb-6 relative z-10 p-4 rounded-2xl bg-foreground/5 shadow-inner">
-              <QRCode
-                value={`${typeof window !== 'undefined' ? window.location.origin : 'https://syncbeats.in'}/room/${roomId}`}
-                size={220}
-                bgColor="#ffffff"
-                fgColor="#000000"
-                qrStyle="dots"
-                eyeRadius={12}
-                logoImage="/favicon.svg"
-                logoWidth={50}
-                logoHeight={50}
-                logoPadding={5}
-                logoPaddingStyle="circle"
-              />
-            </div>
-
-            <p className="tabular text-sm text-foreground font-bold tracking-[0.3em] mb-6 relative z-10">{roomId}</p>
-            <button
-              className="px-6 py-2 bg-foreground/10 hover:bg-foreground/20 rounded-full text-xs font-bold transition-colors"
-              onClick={() => setShowQR(false)}
-            >
-              Close
-            </button>
-          </div>
-        </div>
-      )}
+      {showQR && <RoomInviteSleeve key={roomId} roomId={roomId} onClose={closeRoomInvite} />}
 
       {showScanner && (
         <QRScannerModal onClose={() => setShowScanner(false)} />

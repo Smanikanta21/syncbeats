@@ -10,7 +10,7 @@ Listen together, on your own devices. SyncBeats is an open-source, self-hostable
 ## What you can do
 
 - Create or join a room and invite people with a room code or QR code.
-- Build a shared queue, upload audio you have the rights to use, and play, pause, or seek together.
+- Build a shared queue, share local audio you have the rights to use, and play, pause, or seek together.
 - Let any participant control playback, with host-managed private rooms and join approval.
 - Adjust participant volume and use the room's audio and visualizer controls.
 - Explore music search and playlist integrations when the relevant providers are configured.
@@ -63,7 +63,24 @@ npm run dev
 
 Open **http://localhost:3000**. The backend runs at **http://localhost:4000** and exposes `/health`. Use a fresh local database for the migration command above.
 
-The landing-page demo works without provider accounts. Account registration and email verification require your own Resend development credentials and verified sender; Google login requires your own OAuth app. Music providers require their own configuration and may need `yt-dlp` or `ffmpeg`. See the [full setup and verification guide](dev/LOCAL_DEVELOPMENT.md) before testing authenticated rooms or integrations.
+The landing-page demo works without provider accounts. See the [full setup and verification guide](dev/LOCAL_DEVELOPMENT.md) for authenticated rooms and integrations.
+
+## Which services do I need?
+
+| Goal | Dependencies |
+| --- | --- |
+| Run the web app and backend | Node.js 24, npm, PostgreSQL with `pg_trgm`, a local `JWT_SECRET` and the two environment files above. Docker is one way to run PostgreSQL. |
+| Sign in | Configure Resend and a verified sender for email verification, or your own Google OAuth app. |
+| Search saved metadata | PostgreSQL and the Node process. A new database has no songs. The [benchmark fixture](docs/PERFORMANCE.md) works without a provider account. |
+| Play online tracks | Video metadata search and a URL resolver such as `yt-dlp` or a configured RapidAPI fallback. The browser fetches audio directly from the provider CDN. |
+| Import playlists | Configure the provider integration used by the import flow. Saved playlist search itself queries PostgreSQL. |
+| Inspect or monitor | The private database visualizer, separate telemetry database and Sentry are optional. Sentry requires your own DSN. |
+
+A single Node process owns live room state. **Redis is optional** and its Socket.IO adapter only distributes broadcasts. Keep one authority per room. S3, CloudFront, a server audio cache, a separate search cluster and a standalone sync service are unnecessary for current web playback. See [system design](docs/SYSTEM_DESIGN_DIAGRAMS.md) and [audio delivery](docs/AUDIO_DELIVERY.md).
+
+## Measure performance
+
+Saved songs appear as soon as the database responds. Search results use short-lived metadata caching and PostgreSQL trigram indexes. The [performance guide](docs/PERFORMANCE.md) includes before-and-after timings, a disposable 100,000-song fixture, a three-client network probe and instructions for reading `Server-Timing`. Report browser, devices and network conditions with results. Ping time alone cannot demonstrate speaker alignment.
 
 ## Repository layout
 
@@ -88,6 +105,8 @@ Start web contributions from `nodejs-dev` in your fork and open a focused pull r
 ## Help improve SyncBeats
 
 Start with a reproducible bug report, a documentation fix, or an accessibility improvement. The [contribution guide](CONTRIBUTING.md) explains branches, package checks, and multi-device verification. Use the GitHub issue templates for bugs and feature ideas. Maintainers will mark suitable issues `good first issue` or `help wanted` as they are scoped.
+
+Want to introduce the project to a developer group? Use the [demo and contributor outreach guide](docs/OPEN_SOURCE_PLAN.md#show-the-project-to-developers).
 
 Please follow the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately using the [security policy](SECURITY.md).
 

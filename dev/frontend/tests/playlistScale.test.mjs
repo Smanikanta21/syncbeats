@@ -88,8 +88,6 @@ test('an inaccessible later Spotify page fails rather than silently returning a 
 test('the primary authenticated playlist reader preserves all 500 tracks', async () => {
   const requests = [];
   const { MusicBridgeService } = isolated('../../syncbeats-server/src/services/MusicBridgeService.ts', {
-    'yt-search': () => { throw new Error('Metadata import must not search YouTube'); },
-    '@distube/ytdl-core': {},
     '../utils/spotifyPlaylistFetcher': {},
   }, {
     console: { log() {}, warn() {}, error() {} },
@@ -118,6 +116,7 @@ const policy = loadTypeScript('lib/prefetchPolicy.ts');
 
 function prefetchHarness(isCurrentReady) {
   const downloads = [];
+  const resolutions = [];
   const cleanups = [];
   const timers = [];
   const queue = Array.from({ length: 500 }, (_, index) => ({
@@ -135,7 +134,7 @@ function prefetchHarness(isCurrentReady) {
     '../lib/roomState': roomState,
     '../lib/prefetchPolicy': policy,
     '../lib/trackDownload': {
-      resolvePlayableTrack: async track => track.trackUrl,
+      resolvePlayableTrack: async track => { resolutions.push(track.id); return track.trackUrl; },
       downloadTrack: async (...args) => { downloads.push(args); return { blob: new Blob(['audio fixture']), cached: true, reusable: true }; },
     },
   }, {
@@ -147,15 +146,14 @@ function prefetchHarness(isCurrentReady) {
   });
   hook.useTrackPrefetcher({ snapshot: { queue, repeatMode: 'off', shuffle: false },
     roomId: 'fixture-room', currentTime: 179, duration: 180, isCurrentReady });
-  return { downloads, cleanups, timers };
+  return { downloads, resolutions, cleanups, timers };
 }
 
-test('a 500-track queue prefetches only the upcoming track', async () => {
+test('a 500-track queue prepares only the next song in temporary RAM', async () => {
   const harness = prefetchHarness(true);
   await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(harness.resolutions, ['queue-1']);
   assert.equal(harness.downloads.length, 1);
-  assert.equal(harness.downloads[0][2].title, 'Song 1');
-  assert.equal(harness.downloads[0][2].priority, 'prefetch');
   harness.cleanups.forEach(cleanup => cleanup());
 });
 

@@ -161,7 +161,7 @@ function cleanForSearch(rawTitle: string, providedArtist?: string | null): { tit
   cleaned = cleaned.replace(/\s+/g, ' ').trim();
 
   // If we already have a dedicated artist, just return the cleaned title
-  if (providedArtist && providedArtist.trim().length > 0) {
+  if (providedArtist?.trim() && !/^unknown(?: artist)?$/i.test(providedArtist.trim())) {
     return { title: cleaned, artist: providedArtist.trim() };
   }
 
@@ -187,7 +187,8 @@ function cleanForSearch(rawTitle: string, providedArtist?: string | null): { tit
 async function fetchLyrics(
   rawTitle: string,
   rawArtist?: string | null,
-  duration?: number
+  duration?: number,
+  signal?: AbortSignal
 ): Promise<LyricLine[] | null> {
   const { title, artist } = cleanForSearch(rawTitle, rawArtist);
 
@@ -196,28 +197,25 @@ async function fetchLyrics(
   const query = artist ? `${artist} ${title}` : title;
   const url = `/api/lyrics?q=${encodeURIComponent(query)}`;
 
-  try {
-    const res = await fetch(url, {
-      headers: { "Lrclib-Client": "SyncBeats/1.0" },
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!data || !Array.isArray(data) || !data.length) return null;
+  const res = await fetch(url, {
+    headers: { "Lrclib-Client": "SyncBeats/1.0" },
+    signal,
+  });
+  if (!res.ok) throw new Error("Lyrics provider unavailable");
+  const data = await res.json();
+  if (!Array.isArray(data)) throw new Error("Invalid lyrics response");
+  if (!data.length) return null;
 
-    const synced = data.filter((d: any) => d.syncedLyrics);
-    // Prefer the result whose length matches ours. Search is relevance-sorted, so
-    // the top hit is often a remix/live/sped-up cut whose timings are seconds off.
-    const best =
-      (duration
-        ? synced.find((d: any) => Math.abs((d.duration ?? 0) - duration) <= 2)
-        : null) ?? synced[0];
-    if (!best?.syncedLyrics) return null;
+  const synced = data.filter((d: any) => d.syncedLyrics);
+  // Prefer the result whose length matches ours. Search is relevance-sorted, so
+  // the top hit is often a remix/live/sped-up cut whose timings are seconds off.
+  const best =
+    (duration && Number.isFinite(duration) && duration > 0
+      ? synced.find((d: any) => Math.abs((d.duration ?? 0) - duration) <= 2)
+      : null) ?? synced[0];
+  if (!best?.syncedLyrics) return null;
 
-    return parseLrc(best.syncedLyrics);
-  } catch {
-    // A missing/offline lyrics provider must not interrupt playback.
-    return null;
-  }
+  return parseLrc(best.syncedLyrics);
 }
 
 /* ─── Sub-frame playback clock ────────────────────────────────────────────────
@@ -255,7 +253,7 @@ export function SyncedLyrics({ title, artist, currentTime = 0, duration, dataRef
   const [lines, setLines] = useState<LyricLine[]>([]);
   const [status, setStatus] = useState<"idle" | "loading" | "error" | "no-lyrics">("idle");
   const [activeIdx, setActiveIdx] = useState(0);
-  const prevKeyRef = useRef("");
+  const [retryCount, setRetryCount] = useState(0);
   const lineRefs = useRef<(HTMLElement | null)[]>([]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number>(0);
@@ -286,22 +284,21 @@ export function SyncedLyrics({ title, artist, currentTime = 0, duration, dataRef
 
   /* ── Fetch lyrics when track changes ─────────────────────────────────── */
   useEffect(() => {
-    if (!title) return;
-    const key = `${title}::${artist ?? ""}`;
-    if (key === prevKeyRef.current) return;
-
-    setStatus("loading");
-    // Wait for the decoder to report duration — we need it to pick the lyrics
-    // version that actually matches this cut. The effect re-runs when it lands.
-    if (!duration) return;
-    prevKeyRef.current = key;
-
     setLines([]);
     setActiveIdx(0);
     lastIdxRef.current = -1;
+    if (!title) {
+      setStatus("idle");
+      return;
+    }
+    setStatus("loading");
+    const controller = new AbortController();
 
-    fetchLyrics(title, artist, duration)
+    // Saved rooms already have track metadata, even before audio is decoded.
+    // Search immediately; when duration arrives, refine the version match.
+    fetchLyrics(title, artist, duration, controller.signal)
       .then(result => {
+        if (controller.signal.aborted) return;
         if (result && result.length > 0) {
           setLines(result);
           setStatus("idle");
@@ -309,8 +306,12 @@ export function SyncedLyrics({ title, artist, currentTime = 0, duration, dataRef
           setStatus("no-lyrics");
         }
       })
-      .catch(() => setStatus("error"));
-  }, [title, artist, duration]);
+      .catch(() => {
+        if (!controller.signal.aborted) setStatus("error");
+      });
+    // A late response must not replace lyrics after a track change or rejoin.
+    return () => controller.abort();
+  }, [title, artist, duration, retryCount]);
 
   /* ── rAF-driven active line tracker (device-native FPS) ─────────────── */
   const timeRef = useRef(currentTime);
@@ -376,8 +377,11 @@ export function SyncedLyrics({ title, artist, currentTime = 0, duration, dataRef
       <div className="flex flex-col items-center justify-center h-full gap-6 text-foreground/50">
         <InstrumentalDots className="scale-150" />
         <p className="text-[11px] font-semibold opacity-50">
-          {status === "error" ? "Couldn't load lyrics" : "Instrumental"}
+          {status === "error" ? "Couldn't load lyrics" : "No timed lyrics found"}
         </p>
+        <button type="button" onClick={() => setRetryCount(count => count + 1)} className="text-xs font-medium text-foreground/70 hover:text-foreground underline underline-offset-4">
+          Try again
+        </button>
       </div>
     );
   }

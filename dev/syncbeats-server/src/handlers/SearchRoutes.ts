@@ -2,45 +2,55 @@ import { Router } from 'express';
 import { requireAuth } from '../auth/authMiddleware';
 import { buildFeed } from '../recommendations/engine';
 import { loadTaste, loadSignals } from '../recommendations/store';
-import ytSearch from 'yt-search';
+import { searchVideos } from '../services/videoSearch';
 import prisma from '../db/prisma';
+import { audioSourceHandler, resolveFreshAudio } from '../utils/audioResolve';
 import { YT_ID_PATTERN } from '../utils/youtube';
-import { matchToYouTubeFallback } from './MusicBridgeRoutes';
+import { catalogCache, CatalogBusy, searchTerm } from '../services/catalogSearch';
+import { catalogLimiter, searchLimiter, audioResolveLimiter } from '../middleware/rateLimiter';
+
+const searchCatalog = catalogCache(async query => {
+  const songs = await prisma.song.findMany({
+    where: {
+      OR: [
+        { title: { contains: query, mode: 'insensitive' } },
+        { artist: { contains: query, mode: 'insensitive' } },
+      ],
+      youtubeId: { not: null },
+    },
+    select: { youtubeId: true, title: true, artist: true, youtubeThumbnail: true, albumArt: true, duration: true },
+    take: 10,
+  });
+  return songs.map(s => ({
+    url: `youtube:${s.youtubeId}`,
+    type: 'spotify-db',
+    title: s.title,
+    thumbnail: s.youtubeThumbnail || s.albumArt || '',
+    uploaderName: s.artist,
+    duration: s.duration || 0,
+  }));
+});
 
 export function createSearchRoutes(): Router {
   const router = Router();
 
-  router.get('/songs', async (req, res) => {
+  router.get('/songs', catalogLimiter, async (req, res) => {
     try {
-      const query = req.query.q as string;
+      const query = searchTerm(req.query.q);
       if (!query) {
-        res.status(400).json({ error: 'Query parameter "q" is required' });
+        res.status(400).json({ error: 'Enter a search of 1 to 200 characters.' });
         return;
       }
-
-      console.log(`[Search] Querying database for: ${query}`);
-      const songs = await prisma.song.findMany({
-        where: {
-          OR: [
-            { title: { contains: query, mode: 'insensitive' } },
-            { artist: { contains: query, mode: 'insensitive' } }
-          ],
-          youtubeId: { not: null }
-        },
-        take: 10
-      });
-
-      const results = songs.map(s => ({
-        url: `youtube:${s.youtubeId}`,
-        type: 'spotify-db',
-        title: s.title,
-        thumbnail: s.youtubeThumbnail || s.albumArt || '',
-        uploaderName: s.artist,
-        duration: s.duration || 0,
-      }));
-
+      const start = performance.now();
+      const { rows: results, status } = await searchCatalog(query);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Server-Timing', `catalog;dur=${(performance.now() - start).toFixed(2)};desc="${status}"`);
       res.json({ results });
     } catch (err) {
+      if (err instanceof CatalogBusy) {
+        res.status(503).json({ error: 'Catalog busy. Please try again shortly.' });
+        return;
+      }
       console.error('[Search] Local song search failed:', err);
       res.status(500).json({ error: 'Failed to perform local search' });
     }
@@ -84,17 +94,15 @@ export function createSearchRoutes(): Router {
     } catch { res.status(503).json({ error: 'Suggestions are temporarily unavailable. Please try again.' }); }
   });
 
-  router.get('/youtube', async (req, res) => {
+  router.get('/youtube', searchLimiter, async (req, res) => {
     try {
-      const query = req.query.q as string;
-      if (!query) {
+      const query = req.query.q;
+      if (typeof query !== 'string' || !query.trim() || query.length > 200) {
         res.status(400).json({ error: 'Query parameter "q" is required' });
         return;
       }
 
-      console.log(`[Search] Querying YouTube for: ${query}`);
-      const r = await ytSearch(query);
-      const videos = r.videos.slice(0, 10).map(v => ({
+      const videos = (await searchVideos(query.trim())).map(v => ({
         id: v.videoId,
         title: v.title,
         artist: v.author.name,
@@ -109,50 +117,8 @@ export function createSearchRoutes(): Router {
     }
   });
 
-  router.get('/youtube/download', async (req, res) => {
-    try {
-      const videoId = req.query.videoId as string;
-      if (!videoId) {
-        res.status(400).json({ error: 'Query parameter "videoId" is required' });
-        return;
-      }
-
-      await streamYoutubeAudio(videoId, req, res);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Truncated YouTube ID')) {
-        console.warn(`[Search] Suppressed truncated ID request: ${req.query.videoId}`);
-      } else {
-        console.error('[Search] stream failed:', err);
-      }
-      if (!res.headersSent) {
-        res.status(400).json({ error: msg });
-      }
-    }
-  });
-
-  // Prefetch endpoint — download the next song in the background so it's cached
-  // when the current song ends. Returns immediately with { ok: true, cached: bool }.
-  router.post('/youtube/prefetch', async (req, res) => {
-    try {
-      const { videoId } = req.body;
-      if (!videoId) {
-        res.status(400).json({ error: 'videoId is required' });
-        return;
-      }
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to initiate prefetch' });
-    }
-  });
-
-  router.get('/youtube/download', (req, res) => {
-    const videoId = req.query.videoId as string;
-    if (!videoId) {
-      res.status(400).json({ error: 'Query parameter "videoId" is required' });
-      return;
-    }
-    streamYoutubeAudio(videoId, req, res);
-  });
+  // Compatibility URL: resolve metadata or redirect; never download audio here.
+  router.get('/youtube/download', audioResolveLimiter, audioSourceHandler(resolveYoutubeAudioSource));
 
   return router;
 }
@@ -225,7 +191,7 @@ export function findYtDlpPath(): string {
   return 'yt-dlp';
 }
 
-export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath: string): Promise<string | null> {
+export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath: string, attemptTimeoutMs = 4000, allowLegacyFallbacks = true): Promise<string | null> {
   const watchUrl = `https://www.youtube.com/watch?v=${youtubeId}`;
   const { spawn } = require('child_process');
 
@@ -243,6 +209,10 @@ export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath:
         watchUrl
       ];
       const child = spawn(ytDlpPath, args);
+      const deadline = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        resolve(null);
+      }, attemptTimeoutMs);
       let stdout = '';
       let stderr = '';
 
@@ -250,6 +220,7 @@ export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath:
       child.stderr.on('data', (d: any) => { stderr += d.toString(); });
 
       child.on('close', (code: number) => {
+        clearTimeout(deadline);
         const lines = stdout.split('\n').map(l => l.trim()).filter(l => /^https?:\/\//.test(l));
         if (code === 0 && lines.length > 0) {
           resolve(lines[0]);
@@ -261,6 +232,7 @@ export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath:
         }
       });
       child.on('error', (err: any) => {
+        clearTimeout(deadline);
         console.error(`[Search] yt-dlp spawn error:`, err);
         resolve(null);
       });
@@ -274,6 +246,7 @@ export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath:
   // Tier 2: IPv6 fallback — useful on bot-checked IPs where IPv6 has better luck
   url = await attempt(true, []);
   if (url) return url;
+  if (!allowLegacyFallbacks) return null;
 
   // Tier 3: play-dl fallback engine
   try {
@@ -303,248 +276,17 @@ export async function resolveYoutubeAudioDirectUrl(youtubeId: string, ytDlpPath:
   return null;
 }
 
-export async function streamYoutubeAudio(rawInput: string, _req: any, res: any): Promise<void> {
-  const cleanId = extractYoutubeIdOrSongId(rawInput);
-  if (!cleanId || cleanId.length < 5) {
-    if (!res.headersSent) res.status(400).json({ error: `Truncated YouTube ID: ${rawInput}` });
-    return;
-  }
-
-  const path = require('path');
-  const fs   = require('fs');
-  let targetYoutubeId = cleanId;
-
-  // ── DB lookup: resolve Song ID → YouTube ID ────────────────────────────────
-  try {
-    const dbSong = await prisma.song.findFirst({
-      where: { OR: [{ id: cleanId }, { youtubeId: cleanId }] }
-    });
-    if (dbSong?.youtubeId) {
-      targetYoutubeId = dbSong.youtubeId;
-    } else if (dbSong) {
-      console.log(`[Search] Song in DB lacks youtubeId, resolving: ${dbSong.title} - ${dbSong.artist}`);
-      const yt = await matchToYouTubeFallback(dbSong.title, dbSong.artist || '');
-      if (yt?.youtubeId) {
-        targetYoutubeId = yt.youtubeId;
-        await prisma.song.update({
-          where: { id: dbSong.id },
-          data: { youtubeId: yt.youtubeId, youtubeThumbnail: yt.thumbnail }
-        }).catch(err => console.warn('[Search] DB update failed:', err));
-      }
-    }
-  } catch (dbErr) {
-    console.warn('[Search] DB lookup failed, falling back to direct stream:', dbErr);
-  }
-
-  const ytDlpPath = findYtDlpPath();
-
-  // ── Server-disk cache: tmp/<videoId>.m4a ─────────────────────────────────
-  // Matches main branch: downloads AAC m4a audio natively via yt-dlp
-  const tmpDir = path.resolve(process.cwd(), 'tmp');
-  const outputFile = path.resolve(tmpDir, `${targetYoutubeId}.m4a`);
-
-  if (!fs.existsSync(tmpDir)) {
-    fs.mkdirSync(tmpDir, { recursive: true });
-  }
-
-  // ── Cache HIT — serve instantly ──────────────────────────────────────────
-  if (fs.existsSync(outputFile)) {
-    try {
-      const stats = fs.statSync(outputFile);
-      if (stats.size > 100 * 1024) {
-        console.log(`[Search] Server-disk cache HIT for ${targetYoutubeId} — serving instantly (${(stats.size / 1024 / 1024).toFixed(2)} MB)`);
-        return sendCachedAudio(res, outputFile);
-      } else {
-        console.warn(`[Search] Removing corrupted cached file for ${targetYoutubeId} (${stats.size} bytes)`);
-        fs.unlinkSync(outputFile);
-      }
-    } catch {}
-  }
-
-  // ── In-flight deduplication ───────────────────────────────────────────────
-  let inflight = inflightStreams.get(targetYoutubeId);
-  if (inflight) {
-    console.log(`[Search] Piggybacking on inflight download for ${targetYoutubeId}`);
-    const success = await inflight;
-    if (success && fs.existsSync(outputFile)) {
-      return sendCachedAudio(res, outputFile);
-    } else {
-      return res.status(502).json({ error: 'YouTube track unavailable or restricted', videoId: targetYoutubeId });
-    }
-  }
-
-  // ── Cache MISS — download via yt-dlp natively with RapidAPI fallback ──────
-  console.log(`[Search] Downloading audio for: https://www.youtube.com/watch?v=${targetYoutubeId}`);
-
-  const downloadPromise = (async (): Promise<boolean> => {
-    const { spawn } = require('child_process');
-    const partFile = `${outputFile}.part`;
-    const rapidPartFile = `${outputFile}_rapid.tmp`;
-
-    let childProcess: any = null;
-    const abortController = new AbortController();
-
-    const ytDlpPromise = new Promise<boolean>((resolve) => {
-      const ytDlpArgs = [
-        '--no-warnings',
-        '--socket-timeout', '6',
-        '--retries', '1',
-        '-f', 'bestaudio[ext=m4a]',
-        '--concurrent-fragments', '4',
-        '-o', partFile,
-        `https://www.youtube.com/watch?v=${targetYoutubeId}`
-      ];
-      const child = spawn(ytDlpPath, ytDlpArgs);
-      childProcess = child;
-
-      const timer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch {}
-        try { if (fs.existsSync(partFile)) fs.unlinkSync(partFile); } catch {}
-        resolve(false);
-      }, 10000);
-
-      child.on('close', (code: number) => {
-        clearTimeout(timer);
-        if (code === 0 && fs.existsSync(partFile)) {
-          try {
-            const stats = fs.statSync(partFile);
-            if (stats.size > 100 * 1024) {
-              if (!fs.existsSync(outputFile)) {
-                fs.renameSync(partFile, outputFile);
-                console.log(`[Search] Successfully downloaded ${targetYoutubeId} via yt-dlp (${(stats.size / 1024 / 1024).toFixed(2)} MB)`);
-              }
-              return resolve(true);
-            }
-          } catch {}
-        }
-        try { if (fs.existsSync(partFile)) fs.unlinkSync(partFile); } catch {}
-        resolve(false);
-      });
-      child.on('error', (err: any) => {
-        clearTimeout(timer);
-        console.warn(`[Search] yt-dlp spawn error:`, err?.message || err);
-        try { if (fs.existsSync(partFile)) fs.unlinkSync(partFile); } catch {}
-        resolve(false);
-      });
-    });
-
-    const rapidPromise = (async (): Promise<boolean> => {
-      if (fs.existsSync(outputFile)) return true;
-      const ok = await fetchViaRapidAPI(targetYoutubeId, rapidPartFile, abortController.signal);
-      if (ok && fs.existsSync(rapidPartFile)) {
-        if (!fs.existsSync(outputFile)) {
-          try {
-            const stats = fs.statSync(rapidPartFile);
-            if (stats.size > 100 * 1024) {
-              fs.renameSync(rapidPartFile, outputFile);
-              console.log(`[Search] Successfully downloaded ${targetYoutubeId} via RapidAPI (${(stats.size / 1024 / 1024).toFixed(2)} MB)`);
-              return true;
-            }
-          } catch {}
-        }
-      }
-      try { if (fs.existsSync(rapidPartFile)) fs.unlinkSync(rapidPartFile); } catch {}
-      return false;
-    })();
-
-    await new Promise<boolean>((resolve) => {
-      let resolved = false;
-      let finished = 0;
-      const onDone = (ok: boolean) => {
-        finished++;
-        if (ok && !resolved) {
-          resolved = true;
-          if (childProcess) {
-            try { childProcess.kill('SIGKILL'); } catch {}
-          }
-          abortController.abort();
-          return resolve(true);
-        }
-        if (finished >= 2 && !resolved) {
-          resolved = true;
-          return resolve(false);
-        }
-      };
-      ytDlpPromise.then(onDone);
-      rapidPromise.then(onDone);
-    });
-
-    return fs.existsSync(outputFile);
-  })();
-
-  inflightStreams.set(targetYoutubeId, downloadPromise);
-  let success = false;
-  try {
-    success = await downloadPromise;
-  } finally {
-    inflightStreams.delete(targetYoutubeId);
-  }
-
-  if (success && fs.existsSync(outputFile)) {
-    return sendCachedAudio(res, outputFile);
-  } else {
-    if (!res.headersSent) {
-      return res.status(502).json({ error: 'YouTube track unavailable or restricted', videoId: targetYoutubeId });
-    }
-  }
+/** Resolve a fresh external URL without downloading or caching audio. */
+export function resolveYoutubeAudioSource(videoId: string, rapidOnly = false) {
+  return resolveFreshAudio(
+    () => rapidOnly ? Promise.resolve(null) : resolveYoutubeAudioDirectUrl(videoId, findYtDlpPath(), 3000, false),
+    () => getRapidApiUrl(videoId, AbortSignal.timeout(12_000)),
+  );
 }
-
-function sendCachedAudio(res: any, filePath: string) {
-  const fs = require('fs');
-  try {
-    const buf = Buffer.alloc(12);
-    const fd = fs.openSync(filePath, 'r');
-    fs.readSync(fd, buf, 0, 12, 0);
-    fs.closeSync(fd);
-    const isMp3 = (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) || (buf[0] === 0xFF && (buf[1] & 0xE0) === 0xE0);
-    if (isMp3) {
-      res.type('audio/mpeg');
-    } else {
-      res.type('audio/mp4');
-    }
-  } catch {}
-  res.setHeader('Accept-Ranges', 'bytes');
-  return res.sendFile(filePath);
-}
-
-const inflightStreams = new Map<string, Promise<boolean>>();
 
 const exhaustedRapidKeys = new Set<string>();
 
-async function fetchViaRapidAPI(videoId: string, outputFile: string, signal?: AbortSignal): Promise<boolean> {
-  const fs = require('fs');
-  const downloadLink = await getRapidApiUrl(videoId, signal);
-  if (!downloadLink || signal?.aborted) return false;
-  try {
-    const audioRes = await fetch(downloadLink, {
-      signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': '*/*',
-        'Referer': 'https://youtube-mp36.p.rapidapi.com/'
-      }
-    });
-    if (!audioRes.ok) {
-      console.warn(`[Proxy] RapidAPI audio download returned status ${audioRes.status}`);
-      return false;
-    }
-    const arrayBuf = await audioRes.arrayBuffer();
-    if (signal?.aborted) return false;
-    if (arrayBuf.byteLength > 100 * 1024) {
-      fs.writeFileSync(outputFile, Buffer.from(arrayBuf));
-      return true;
-    } else {
-      console.warn(`[Proxy] RapidAPI returned too small buffer: ${arrayBuf.byteLength} bytes`);
-    }
-  } catch (err: any) {
-    if (err?.name !== 'AbortError') {
-      console.warn(`[Proxy] RapidAPI audio download error:`, err?.message || err);
-    }
-  }
-  return false;
-}
-
-async function getRapidApiUrl(videoId: string, signal?: AbortSignal): Promise<string | null> {
+export async function getRapidApiUrl(videoId: string, signal?: AbortSignal): Promise<string | null> {
   const keysStr = process.env.RAPID_API_KEYS || process.env.RAPID_API_KEY;
   if (!keysStr) return null;
 
@@ -580,7 +322,7 @@ async function getRapidApiUrl(videoId: string, signal?: AbortSignal): Promise<st
 
         const data = (await apiRes.json()) as { link?: string; status?: string };
         if (data.link) {
-          console.log(`[Proxy] RapidAPI link resolved using key ${key.slice(0, 5)}...`);
+          console.log('[AudioResolve] RapidAPI link resolved');
           return data.link;
         } else if (data.status === 'processing') {
           await new Promise(r => setTimeout(r, 1200));
@@ -590,7 +332,7 @@ async function getRapidApiUrl(videoId: string, signal?: AbortSignal): Promise<st
       }
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
-        console.warn(`[Proxy] RapidAPI key evaluation error:`, err?.message || err);
+        console.warn(`[AudioResolve] RapidAPI key evaluation error:`, err?.message || err);
       }
     }
   }

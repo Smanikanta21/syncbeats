@@ -2,6 +2,10 @@
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
+## Web development working folder
+
+For `nodejs-dev`, use `dev/` as the working directory and scope web implementation to `frontend/`, `syncbeats-server/`, and `db-visualizer/`. Shared root configuration and documentation may be updated when the task requires them. See `dev/LOCAL_DEVELOPMENT.md` for local startup commands.
+
 ## Project Overview
 
 **SyncBeats** is a full-stack app for synchronized music playback across multiple devices (< 25ms target) using NTP-style clock offset estimation plus drift correction. Live at syncbeats.in. Monorepo layout:
@@ -67,9 +71,9 @@ Key Room behaviors:
 - **No host gate for playback** — any participant can play/pause/seek (some room-management actions like private-mode toggle and join approval are host-only).
 - **Readiness gate**: `play()` is deferred (`pendingPlay`) until all clients report `room:clientReady`; the server then schedules playback ~800ms in the future via a shared `startEpoch`.
 - **Timeline model**: playback position is derived from `{startEpoch, pauseOffset, isPlaying}` — clients compute `expected = (serverNow - startEpoch) / 1000`.
-- Queue (drag-reorder, shuffle, repeat modes), per-participant volume, spatial positions.
+- Queue (drag-reorder, shuffle, repeat modes), per-participant volume. Spatial audio is disabled and snapshots retain an empty `spatial` array for compatibility.
 
-**Persistence**: the database is the source of truth; Room state is transient and hydrated from Prisma (`db/RoomRepository.ts`) on room creation/join. Stale rooms (60 days without access, no participants) are cleaned up hourly along with their uploaded files.
+**Persistence**: the database is the source of truth; Room state is transient and hydrated from Prisma (`db/RoomRepository.ts`) on room creation/join. Room codes and queues persist across inactivity. Hosts can end rooms explicitly. The hourly Mac beta cleanup only removes expired signups.
 
 ### Clock sync — there is no server-side SyncEngine
 
@@ -92,7 +96,7 @@ Clients do **not** apply playback changes optimistically — commands round-trip
 
 `/auth` (JWT + Google OAuth + email verification/reset via Resend), `/users`, `/rooms` (create/list/upload/queue), `/devices` (trusted devices), `/search`, `/youtube`, `/spotify`, `/history`, `/api/playlists`, `/api/bridge` (MusicBridge). Music sourcing uses yt-dlp/ytdl/play-dl and Spotify metadata — these handlers are large and external-API heavy.
 
-**Audio serving**: uploaded files are served from `uploads/` by a hand-rolled `/files/:filename` route in `server.ts` that implements HTTP 206 byte-range streaming — `express.static` was insufficient (browsers need partial content for seeking, and multiple devices buffering at once stalled without it). Don't replace it with `express.static`.
+**Audio delivery**: for online catalog tracks, the web client asks `/rooms/:roomId/yt-resolve?videoId=...&format=json` for a fresh HTTPS CDN URL and fetches audio directly from that CDN. Native clients receive a 302 CDN redirect from the same endpoint. The backend only resolves catalog metadata; it does not download, cache, seed, or serve catalog audio files. The separate local-file sharing mode still uses Socket.IO chunk relays. `/yt-proxy` and `/search/youtube/download` are compatibility redirects. See `docs/AUDIO_DELIVERY.md`.
 
 ### Native Swift App (macOS/iOS)
 

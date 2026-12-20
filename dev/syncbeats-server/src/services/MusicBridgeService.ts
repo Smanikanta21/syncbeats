@@ -1,5 +1,3 @@
-import ytSearch from 'yt-search';
-import ytdl from '@distube/ytdl-core';
 import { fetchEntirePlaylist, SpotifyTrackMetadata } from '../utils/spotifyPlaylistFetcher';
 
 // ── Spotify app client-credentials token cache (scoped to this service) ──────
@@ -258,34 +256,5 @@ export class MusicBridgeService {
 
     console.log(`[MusicBridge] Embed scraper: ${tracks.length} tracks (Spotify embed cap: 100).`);
     return { name: playlistName, coverUrl, tracks };
-  }
-
-  // ───────────────────────────────────────────────────────────────────────────
-  // getAudioStreamUrl  (YouTube resolution — unchanged)
-  // ───────────────────────────────────────────────────────────────────────────
-  static async getAudioStreamUrl(title: string, artist: string): Promise<string> {
-    try {
-      const searchStr = `${title} ${artist} audio`;
-      console.log(`[MusicBridge] Searching YouTube for: "${searchStr}"`);
-      const searchResult = await ytSearch(searchStr);
-      const video = searchResult.videos[0];
-      if (!video) throw new Error('No YouTube video found for this track.');
-
-      console.log(`[MusicBridge] Found: ${video.title} (${video.url})`);
-      const info         = await ytdl.getInfo(video.url);
-      const audioFormats = ytdl.filterFormats(info.formats, 'audioonly');
-      if (audioFormats.length === 0) throw new Error('No audio formats found.');
-
-      const bestAudio = audioFormats.reduce((prev, curr) =>
-        (prev.audioBitrate || 0) > (curr.audioBitrate || 0) ? prev : curr
-      );
-      if (!bestAudio.url) throw new Error('Could not extract direct stream URL.');
-
-      console.log(`[MusicBridge] Stream URL extracted (${bestAudio.audioBitrate}kbps ${bestAudio.mimeType})`);
-      return bestAudio.url;
-    } catch (error: any) {
-      console.error('[MusicBridge] YouTube audio error:', error.message);
-      throw new Error(`Could not extract audio stream: ${error.message}`);
-    }
   }
 }

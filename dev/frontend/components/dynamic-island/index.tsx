@@ -2,11 +2,12 @@
 
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
 import { usePathname } from "next/navigation";
+import dynamic from 'next/dynamic';
 import {
   Disc, Pause, Play, SkipForward, SkipBack, Upload,
   Loader2, AlertCircle, AlertTriangle, Activity,
   ChevronLeft, Search, FastForward, Rewind, LogOut, Users,
-  Radio, Volume2, VolumeX, UserPlus, Send, User, LayoutGrid, MessageSquare, Compass, X
+  Radio, Volume2, VolumeX, UserPlus, Send, LayoutGrid, MessageSquare, Compass
 } from "lucide-react";
 import { expandedPanelSize, EXTENDED_ACTIVITY_HEIGHT, EXTENDED_PLAYER_HEIGHT, showBackgroundProgress } from './layout';
 import Link from "next/link";
@@ -23,7 +24,9 @@ import { formatTime } from "../../hooks/useAudioPlayer";
 import { ThemeToggle } from "../ThemeToggle";
 import { useSyncInfo } from "../../context/SyncContext";
 import { useNetworkStats, qualityColor } from "../../hooks/useNetworkStats";
-import { SearchTab } from "../room/SearchTab";
+const SearchTab = dynamic(() => import('../room/SearchTab').then(module => module.SearchTab), {
+  loading: () => <div className="p-4 text-sm text-foreground/60">Loading library…</div>,
+});
 import { useSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { trackCacheKey } from "../../lib/trackIdentity";
@@ -44,40 +47,23 @@ const SPRING = {
 const EASE_OUT = [0.32, 0.72, 0, 1] as [number, number, number, number];
 const EASE_IN = [0.4, 0, 1, 1] as [number, number, number, number];
 
-// Damping ratio 24/(2*sqrt(300*1)) = 0.69 -> ~5% overshoot over ~0.35s, which is
-// what the real island does. At the old 320/26/0.8 the ratio was 0.81, so it
-// overshot 1.2% -- invisible, and the shape read as a plain ease instead.
+// A critically damped shape change expands width and height together without
+// overshooting or pausing at the extended-pill size.
 const SHAPE_SPRING = {
   type: "spring" as const,
-  stiffness: 300,
-  damping: 24,
+  stiffness: 360,
+  damping: 38,
   mass: 1,
 };
 
-// Apple morphs shape-first: the outgoing content blurs out fast, the black shape
-// springs while briefly empty, then the incoming content blurs in as the shape
-// settles. Fading both on one symmetric clock (what this was) reads as two
-// stacked layers cross-dissolving, not as one shape changing form.
+// Content appears as the shape opens, with no exit wait or delayed entrance.
 const contentMorph = (reduce: boolean) =>
-  reduce
-    ? {
-        initial: { opacity: 0 },
-        animate: { opacity: 1 },
-        exit: { opacity: 0, transition: { duration: 0.15 } },
-        transition: { duration: 0.2, ease: "easeOut" as const },
-      }
-    : {
-        initial: { opacity: 0, scale: 0.92, filter: "blur(6px)" },
-        animate: { opacity: 1, scale: 1, filter: "blur(0px)" },
-        exit: {
-          opacity: 0,
-          scale: 0.92,
-          filter: "blur(6px)",
-          transition: { duration: 0.12, ease: EASE_IN },
-        },
-        // Delay ~1/3 of the spring so the shape leads and the content catches up.
-        transition: { duration: 0.24, delay: 0.1, ease: EASE_OUT },
-      };
+  ({
+    initial: { opacity: 0 },
+    animate: { opacity: 1 },
+    exit: { opacity: 0, transition: { duration: reduce ? 0.1 : 0.08 } },
+    transition: { duration: reduce ? 0.1 : 0.18, ease: EASE_OUT },
+  });
 
 const COMPACT_HEIGHT = 44;
 // Extended grows while syncing: the sync bar adds a label row that clips at 44.
@@ -400,14 +386,6 @@ const PlayerTab = ({
         <div className="flex items-center gap-3 sm:gap-4 shrink-0 pr-1 pt-0.5">
           {error ? <AlertCircle className="w-5 h-5 text-[#FF0000]/80" />
                         : <AudioBars isPlaying={effectivePlaying} isSmall={false} isVisible={isVisible} />}
-
-          {isRoom && (
-            <button type="button" onClick={e => { e.stopPropagation(); window.dispatchEvent(new CustomEvent("open-profile-modal")); }}
-              className="p-1.5 rounded-full transition-colors pointer-events-auto active:scale-95 bg-white/5 hover:bg-white/20 group"
-              aria-label="Your profile" title="Your Profile">
-              <User className="w-4 h-4 text-white/80 group-hover:text-white transition-colors" />
-            </button>
-          )}
         </div>
       </div>
 
@@ -966,21 +944,9 @@ export function DynamicIsland() {
   const { settings } = useSettings();
   const islandCustomizer = settings.islandCustomizer || { glowColor: "none", autoShrinkDelaySec: 6, showAlbumArt: true };
 
-  const [isSearchLoading, setIsSearchLoading] = useState(false);
 
   const activeGlowColorHex = useIslandAccent();
 
-  const glowClassMap = {
-    violet: "border border-purple-500/40 shadow-[0_0_30px_rgba(168,85,247,0.45)]",
-    cyan: "border border-cyan-500/40 shadow-[0_0_30px_rgba(6,182,212,0.45)]",
-    emerald: "border border-[#10b981]/40 shadow-[0_0_30px_rgba(16,185,129,0.45)]",
-    amber: "border border-[#f59e0b]/40 shadow-[0_0_30px_rgba(245,158,11,0.45)]",
-    dark: "border border-white/8 shadow-[0_30px_60px_rgba(0,0,0,0.6)]",
-    none: "border border-white/10 shadow-none",
-  };
-  const currentGlowClass = isSearchLoading 
-    ? "border border-white/10 shadow-none"
-    : (glowClassMap[islandCustomizer.glowColor || "none"] || glowClassMap.none);
 
   // ── Island state machine
   // In room: pill / extended / expanded
@@ -994,7 +960,6 @@ export function DynamicIsland() {
   const [wiggle, setWiggle] = useState(false);
   const [isSwallowing, setIsSwallowing] = useState(false);
   const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const submissionRef = useRef(0);
   const restoreTriggerFocus = useCallback(() => {
     const focused = document.activeElement;
@@ -1106,8 +1071,6 @@ export function DynamicIsland() {
   const [volIndicator, setVolIndicator] = useState<{ amount: number; text: string } | null>(null);
   const volTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [isPressing, setIsPressing] = useState(false);
-  const pressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const localProgressRef = useRef(0);
   // ── Auto-sizing: measures actual rendered content height ──────────────────
   const [contentMeasureElement, setContentMeasureElement] = useState<HTMLDivElement | null>(null);
@@ -1144,6 +1107,9 @@ export function DynamicIsland() {
   useLayoutEffect(() => {
     const el = contentMeasureElement;
     if (!el) return;
+    // Set the opening target before paint; later observer updates track content
+    // changes rather than adding a second resize after the entrance animation.
+    if (el.scrollHeight > 0) setMeasuredContentHeight(el.scrollHeight);
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         // Use borderBoxSize if available for accuracy, fallback to scrollHeight
@@ -1155,9 +1121,7 @@ export function DynamicIsland() {
     return () => ro.disconnect();
   }, [contentMeasureElement]);
 
-  const lastTapRef = useRef<number>(0);
-
-  const netStats = useNetworkStats(isRoom, activeTab === "deviceInfo", roomId || undefined);
+  const netStats = useNetworkStats(isRoom, activeTab === "deviceInfo");
 
 
   const [isBufferingStuck, setIsBufferingStuck] = useState(false);
@@ -1219,7 +1183,7 @@ export function DynamicIsland() {
   }, [noticeId, island.expanded, activityIsActive, pathname]);
 
   useEffect(() => () => {
-    for (const ref of [previewTimerRef, clickTimerRef, pressTimerRef, seekTimeoutRef, volTimeoutRef]) {
+    for (const ref of [previewTimerRef, seekTimeoutRef, volTimeoutRef]) {
       if (ref.current) clearTimeout(ref.current);
     }
   }, [pathname]);
@@ -1566,41 +1530,12 @@ export function DynamicIsland() {
     );
   }
 
-  const cancelPress = () => {
-    if (pressTimerRef.current) clearTimeout(pressTimerRef.current);
-    pressTimerRef.current = null;
-    setIsPressing(false);
-  };
   const openIsland = () => {
-    if (!hasTrack) { setInitialSearchMode('youtube'); setSlideDir(0); setActiveTab('search'); }
-    dispatchIsland({ type: 'open' });
-  };
-  const handlePointerDown_room = (event: React.PointerEvent<HTMLDivElement>) => {
-    if ((event.target as Element).closest('button, a, input, select, textarea, [role="slider"]')) return;
-    setIsPressing(true);
-    pressTimerRef.current = setTimeout(() => {
-      cancelPress();
-      openIsland();
-      if (!reduceMotion) navigator.vibrate?.(30);
-    }, 300);
-  };
-  const handlePointerUp_room = () => {
-    if (!pressTimerRef.current) return;
-    cancelPress();
-    const now = Date.now();
-    if (now - lastTapRef.current < 500) {
-      handleToggle();
-      lastTapRef.current = 0;
-      return;
-    }
-    lastTapRef.current = now;
     if (previewTimerRef.current) clearTimeout(previewTimerRef.current);
-    if (!hasTrack) openIsland();
-    else if (islandState === 'pill') {
-      dispatchIsland({ type: 'preview' });
-      const delay = islandCustomizer.autoShrinkDelaySec ?? 6;
-      if (delay > 0) previewTimerRef.current = setTimeout(() => dispatchIsland({ type: 'end-preview' }), delay * 1000);
-    } else dispatchIsland({ type: 'compact' });
+    previewTimerRef.current = null;
+    setSlideDir(0);
+    if (!hasTrack) { setInitialSearchMode('youtube'); setActiveTab('search'); }
+    dispatchIsland({ type: 'open' });
   };
 
   return (
@@ -1636,15 +1571,15 @@ export function DynamicIsland() {
           aria-expanded={isExpanded_room}
           aria-modal={isExpanded_room || undefined}
           tabIndex={isExpanded_room ? -1 : 0}
-          onPointerDown={handlePointerDown_room}
-          onPointerUp={handlePointerUp_room}
           onClickCapture={event => {
             if (docking.suppressClick()) { event.preventDefault(); event.stopPropagation(); }
           }}
           onMouseEnter={() => {
-            if (!isMobile && hasTrack) {
+            if (!isMobile && hasTrack && !isExpanded_room) {
               if (previewTimerRef.current) clearTimeout(previewTimerRef.current);
-              dispatchIsland({ type: 'preview' });
+              // Brief hover intent keeps an ordinary click from first widening
+              // the pill; clicking cancels this preview and expands directly.
+              previewTimerRef.current = setTimeout(() => dispatchIsland({ type: 'preview' }), 180);
             }
           }}
           onMouseLeave={() => {
@@ -1659,18 +1594,9 @@ export function DynamicIsland() {
             }
           }}
           onClick={event => {
-            if (isExpanded_room) return;
-            if (event.detail === 0) { openIsland(); return; }
-            if (!isMobile) {
-              if (clickTimerRef.current) clearTimeout(clickTimerRef.current);
-              clickTimerRef.current = setTimeout(openIsland, 300);
-            }
-          }}
-          onDoubleClick={event => {
-            if (isMobile || isExpanded_room || docking.suppressClick()) return;
-            event.preventDefault();
-            if (clickTimerRef.current) clearTimeout(clickTimerRef.current);
-            handleToggle();
+            if (isExpanded_room || docking.suppressClick()) return;
+            if ((event.target as Element).closest('button, a, input, select, textarea, [role="slider"]')) return;
+            openIsland();
           }}
           initial={false}
           transition={{
@@ -1684,7 +1610,7 @@ export function DynamicIsland() {
             width: currentWidth,
             height: currentHeight,
             borderRadius: currentRadius,
-            scale: reduceMotion ? 1 : isSwallowing ? [1, 1.08, 0.85] : (isPressing && islandState === "pill" ? 0.94 : 1),
+            scale: reduceMotion ? 1 : isSwallowing ? [1, 1.08, 0.85] : 1,
             x: wiggle && !isSwallowing && !reduceMotion ? [0, -5, 5, -5, 5, -5, 5, 0] : 0
           }}
           style={{
@@ -1703,42 +1629,8 @@ export function DynamicIsland() {
             WebkitTouchCallout: "none",
             userSelect: "none",
           }}
-          className={cn("pointer-events-auto select-none no-touch-select focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white", currentGlowClass)}
+          className="pointer-events-auto select-none no-touch-select focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
         >
-          {/* Rotating Border Light Beam — one flat accent arc, no colour fade */}
-          <AnimatePresence>
-            {isSearchLoading && (
-              <motion.div
-                key="rotating-border-trail"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.3 }}
-                className="absolute -inset-[1px] pointer-events-none z-[45] rounded-[inherit] overflow-hidden p-[2px]"
-                style={{
-                  WebkitMask: "linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0)",
-                  WebkitMaskComposite: "xor",
-                  maskComposite: "exclude",
-                }}
-              >
-                <motion.div
-                  animate={reduceMotion ? { rotate: 0 } : { rotate: 360 }}
-                  transition={{ repeat: Infinity, duration: 1.6, ease: "linear" }}
-                  className="w-[300%] h-[300%] -top-[100%] -left-[100%] absolute"
-                  style={{
-                    background: `conic-gradient(from 0deg at 50% 50%,
-                      transparent 0deg,
-                      transparent 250deg,
-                      ${activeGlowColorHex} 250deg,
-                      ${activeGlowColorHex} 360deg
-                    )`,
-                    filter: `drop-shadow(0 0 6px ${activeGlowColorHex}) drop-shadow(0 0 14px ${activeGlowColorHex})`,
-                  }}
-                />
-              </motion.div>
-            )}
-          </AnimatePresence>
-
           {/* Temporary Radial Navigator Gesture Overlay */}
           <AnimatePresence>
             {radialSnapInfo?.isOpen && (
@@ -1756,12 +1648,13 @@ export function DynamicIsland() {
           </AnimatePresence>
 
           {/* Pill content */}
-          <AnimatePresence mode="wait" initial={false}>
+          <AnimatePresence initial={false}>
             {islandState === "pill" && !wiggle && (
               <motion.div
                 key="pill-content"
                 {...contentMorph(!!reduceMotion)}
-                className="absolute inset-0"
+                className="absolute left-0 top-0"
+                style={{ width: pillWidth, height: Math.min(COMPACT_HEIGHT, maxIslandHeight) }}
               >
                 <RoomPill
                   effectivePlaying={effectivePlaying}
@@ -1784,7 +1677,8 @@ export function DynamicIsland() {
               <motion.div
                 key="extended-content"
                 {...contentMorph(!!reduceMotion)}
-                className="absolute inset-0"
+                className="absolute left-0 top-0"
+                style={{ width: extendedWidth, height: extendedHeight }}
               >
                 <RoomExtendedPill
                   effectivePlaying={effectivePlaying}
@@ -1812,17 +1706,11 @@ export function DynamicIsland() {
               <motion.div
                 key="expanded-tab-container"
                 {...contentMorph(!!reduceMotion)}
-                className="w-full h-full relative flex flex-col pointer-events-auto overflow-hidden"
-                style={{ maxHeight: currentHeight }}
+                className="absolute left-0 top-0 flex flex-col pointer-events-auto overflow-hidden"
+                // Keep the body at its destination size while the outer shell
+                // reveals it, so controls don't reflow through pill widths.
+                style={{ width: expandedWidth, height: expandedHeight }}
               >
-                <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 px-4" style={{ height: expandedSize.headerHeight }}>
-                  <span className="min-w-0 truncate text-sm font-medium text-white/80">
-                    {{ player: 'Now playing', search: 'Add music', network: 'Network', deviceInfo: 'Devices', requests: 'Join requests', chat: 'Room chat', invite: 'Invite friends' }[activeTab] || 'Room'}
-                  </span>
-                  <button type="button" aria-label="Close island" onClick={closeIsland} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white/60 hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-white">
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
                 <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain" style={{ touchAction: 'pan-y' }}>
                 <div ref={setContentMeasureElement}>
                 <AnimatePresence custom={slideDir} initial={false} mode="wait">
@@ -1864,15 +1752,14 @@ export function DynamicIsland() {
                   {activeTab === "search" && (
                     <motion.div key="search" custom={slideDir} variants={tabVariants} initial="enter" animate="center" exit="exit" transition={SPRING} className="w-full relative">
                       <SearchTab 
+                        key={user?.id ?? 'anonymous'}
                         roomId={roomId!} 
                         initialMode={initialSearchMode}
                         onBack={() => setActiveTab("player")} 
-                        onLoadingStateChange={setIsSearchLoading}
                         isSearchOnly={false} 
                         isPlaying={audio.isPlaying}
                         hasTrack={hasTrack}
                         onSuccess={() => {
-                          setIsSearchLoading(false);
                           setActiveTab('player');
                           dispatchIsland({ type: 'submitted', id: `enqueue:${roomId}:${++submissionRef.current}` });
                           restoreTriggerFocus();

@@ -149,6 +149,8 @@ model Playlist {
   tracks      PlaylistTrack[]
 
   @@index([userId])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "playlists_name_trgm_idx")
+  @@index([description(ops: raw("gin_trgm_ops"))], type: Gin, map: "playlists_description_trgm_idx")
   @@map("playlists")
 }
 
@@ -184,6 +186,8 @@ model Song {
   @@unique([title, artist]) // Deduplication key
   @@index([youtubeId])
   @@index([spotifyId])
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "songs_title_trgm_idx")
+  @@index([artist(ops: raw("gin_trgm_ops"))], type: Gin, map: "songs_artist_trgm_idx")
   @@map("songs")
 }
 

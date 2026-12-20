@@ -1,8 +1,9 @@
-import { getTrack, saveTrack } from './idb';
+import { getTrack, saveTrack } from './memoryAudio';
 import { getAuthToken, getRestUrl } from './api';
 import { trackCacheKey } from './trackIdentity';
 import { localAudioSource } from './audioSource';
 import { ytId } from './youtube';
+import { fetchCdnSource } from './cdnSource';
 import type { TrackQueueItem } from './types';
 
 type Priority = 'playback' | 'prefetch';
@@ -21,6 +22,8 @@ interface DownloadOptions {
   onProgress?: (percent: number | null) => void;
   priority?: Priority;
   headers?: HeadersInit;
+  /** The API returns a CDN URL; audio bytes are fetched without API credentials. */
+  resolveUrl?: boolean;
 }
 interface Consumer { priority: Priority; progress?: DownloadOptions['onProgress']; }
 interface Job {
@@ -111,7 +114,33 @@ export class TrackDownloadPool {
     const started = Date.now();
     const deadline = setTimeout(() => job.controller.abort(), 120_000);
     try {
-      const response = await this.io.fetch(options.url, { signal: job.controller.signal, headers: options.headers });
+      let response: Response;
+      if (options.resolveUrl) {
+        const resolveSource = async (rapidOnly = false) => {
+          const url = options.url + (rapidOnly ? '&provider=rapidapi' : '');
+          return fetchCdnSource(url, {
+            signal: job.controller.signal, headers: options.headers, fetcher: this.io.fetch,
+          });
+        };
+        let source = await resolveSource();
+        const fetchAudio = async (url: string) => {
+          const audio = await this.io.fetch(url, { signal: job.controller.signal, credentials: 'omit', cache: 'no-store' });
+          if (!audio.ok) throw new Error('CDN audio download failed (' + audio.status + ')');
+          return audio;
+        };
+        try {
+          response = await fetchAudio(source.url!);
+        } catch (error) {
+          if (job.controller.signal.aborted) throw aborted();
+          if (source.provider !== 'yt-dlp') throw error;
+          // A signed YouTube URL can reject another IP or browser CORS. Resolve
+          // the alternate CDN without sending audio through our API server.
+          source = await resolveSource(true);
+          response = await fetchAudio(source.url!);
+        }
+      } else {
+        response = await this.io.fetch(options.url, { signal: job.controller.signal, headers: options.headers, cache: 'no-store' });
+      }
       if (!response.ok) throw new Error('Audio download failed (' + response.status + ')');
       const total = Number(response.headers.get('content-length'));
       const reader = response.body?.getReader();
@@ -138,7 +167,7 @@ export class TrackDownloadPool {
       if (job.controller.signal.aborted) throw aborted();
       const keepInMemory = blob.size <= 32 * 1024 * 1024;
       const result = { blob, cached, reusable: cached || keepInMemory, downloadDurationMs };
-      // One compressed fallback, bounded at 32 MiB, also works when IndexedDB is unavailable.
+      // One compressed fallback, bounded at 32 MiB, is retained only in RAM.
       if (keepInMemory) this.prepared = { key, result };
       job.progress = 100;
       for (const consumer of job.consumers) consumer.progress?.(100);
@@ -157,12 +186,12 @@ export function downloadTrack(trackUrl: string, roomId: string, options: Omit<Do
   const base = getRestUrl();
   const source = localAudioSource(trackUrl, process.env.NODE_ENV === 'development');
   const url = id
-    ? base + '/rooms/' + encodeURIComponent(roomId) + '/yt-proxy?videoId=' + id
+    ? base + '/rooms/' + encodeURIComponent(roomId) + '/yt-resolve?videoId=' + id + '&format=json'
     : source.startsWith('/api/') ? source : source.startsWith('/') ? base + source : source;
   const token = getAuthToken();
-  // Attach room authorization only to the same API proxy, never to arbitrary uploaded URLs.
+  // Room authorization goes to our resolver; it is never sent to the CDN.
   const headers = token && (id || source.startsWith('/')) ? { Authorization: 'Bearer ' + token } : undefined;
-  return trackDownloads.load({ ...options, trackUrl, url, headers });
+  return trackDownloads.load({ ...options, trackUrl, url, headers, resolveUrl: !!id });
 }
 
 export async function resolvePlayableTrack(track: TrackQueueItem, roomId: string, signal?: AbortSignal): Promise<string> {

@@ -6,8 +6,6 @@ import express    from 'express';
 import http       from 'http';
 import cors       from 'cors';
 import helmet     from 'helmet';
-import path       from 'path';
-import fs         from 'fs';
 import { Server } from 'socket.io';
 
 import { RoomManager }         from './core/RoomManager';
@@ -108,6 +106,9 @@ export class SyncBeatsServer {
     if (process.env.REDIS_URL) {
       const pubClient = createClient({ url: process.env.REDIS_URL });
       const subClient = pubClient.duplicate();
+      for (const client of [pubClient, subClient]) {
+        client.on('error', err => console.warn('[Redis] Adapter connection error', err.message));
+      }
       try {
         await Promise.all([pubClient.connect(), subClient.connect()]);
         this.io.adapter(createAdapter(pubClient, subClient));
@@ -149,6 +150,7 @@ export class SyncBeatsServer {
     // Intercepted errors are translated, logged to logs/error.log with clear human-readable
     // diagnostics and suggested fixes, and replaced with safe, user-facing messages.
     this.app.use((req, res, next) => {
+      const started = performance.now();
       const originalJson = res.json.bind(res);
       const originalSend = res.send.bind(res);
 
@@ -200,55 +202,16 @@ export class SyncBeatsServer {
           }
           return originalJson({ error: explanation.userFacingMessage });
         }
+        if (!res.headersSent) {
+          res.append('Server-Timing', `app;dur=${(performance.now() - started).toFixed(2)}`);
+        }
         return originalSend(data);
       };
 
       next();
     });
 
-    // Serve uploaded audio files with proper HTTP byte-range streaming.
-    // express.static advertises Accept-Ranges but doesn't implement partial content
-    // (206) responses — which browsers require for audio seeking and mid-file joins.
-    // Without this, 3 devices all buffering simultaneously stall each other.
-    const uploadsDir = path.resolve(process.cwd(), 'uploads');
-    if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
 
-    this.app.get('/files/:filename', (req, res) => {
-      const filename = path.basename(req.params.filename);
-      const filePath = path.join(uploadsDir, filename);
-
-      if (!fs.existsSync(filePath)) { res.status(404).end(); return; }
-
-      const stat = fs.statSync(filePath);
-      const total = stat.size;
-      const rangeHeader = req.headers['range'];
-
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Content-Type', 'audio/mpeg');
-
-      if (rangeHeader) {
-        // Parse e.g. "bytes=1048576-2097151"
-        const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
-        const start = parseInt(startStr, 10);
-        // Instead of capping at 1MB chunks, we stream the rest of the file.
-        // This stops the browser from making dozens of mid-song HTTP requests
-        // which completely freezes the dev server when 3+ phones do it at once. 
-        const end   = endStr ? parseInt(endStr, 10) : total - 1;
-        const chunkSize = end - start + 1;
-
-        res.writeHead(206, {
-          'Content-Range':  `bytes ${start}-${end}/${total}`,
-          'Content-Length': chunkSize,
-        });
-
-        fs.createReadStream(filePath, { start, end }).pipe(res);
-      } else {
-        // Full file request (first load / small files)
-        res.writeHead(200, { 'Content-Length': total });
-        fs.createReadStream(filePath).pipe(res);
-      }
-    });
   }
 
   private setupRoutes(): void {
@@ -393,7 +356,7 @@ fi
     // Must stay last: unknown paths answer with JSON, and anything a handler threw
     // (including async rejections, which Express 5 forwards here) becomes a written
     // message instead of Express's default HTML error page.
-    Sentry.setupExpressErrorHandler(this.app);
+    if (process.env.SENTRY_DSN) Sentry.setupExpressErrorHandler(this.app);
     this.app.use(notFoundHandler);
     this.app.use(errorHandler);
   }

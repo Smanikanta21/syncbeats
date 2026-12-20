@@ -31,6 +31,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
 
   try {
     req.user = authService.verifyToken(token);
+    res.setHeader('Cache-Control', 'private, no-store');
     next();
   } catch {
     res.status(401).json({ error: 'Token expired or invalid' });

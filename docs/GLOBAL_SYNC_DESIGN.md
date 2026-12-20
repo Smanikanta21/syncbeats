@@ -8,7 +8,7 @@ offset and schedules audio through Web Audio. The server is not in the audio
 render loop, so a low-resource VM can serve many small control messages without
 processing audio.
 
-The current US-hosted server cannot mathematically guarantee that devices in
+A single US-hosted server cannot mathematically guarantee that devices in
 China, India, and other regions will be within 25 ms of one another. A clock
 probe measures round-trip delay, but it cannot determine which direction carried
 more delay. A nearby regional time/control edge or a same-LAN coordinator can
@@ -37,10 +37,25 @@ processing time makes the RTT estimate a better network sample. The estimator
 still assumes roughly symmetric one-way paths; no four-timestamp exchange can
 identify path asymmetry from a single endpoint.
 
-The client rejects negative or over-tier RTT samples, fences RTT outliers,
-selects the low-delay subset, and takes the median offset. It blends later
-estimates to avoid jitter-driven jumps. Each client maintains its own estimate;
-the server only echoes the timestamps and shares room playback epochs.
+The browser matches each reply by sequence and echoed send time across both the network graph and playback probes. It measures elapsed time with a monotonic clock. A disconnect cancels outstanding probes. An invalid sample cannot establish clock trust.
+
+The first burst can bootstrap from valid high-RTT replies when every sample exceeds the adaptive gate. After that an entirely noisy burst retains the last offset. Among eligible samples the client removes upper IQR outliers, keeps the fastest 35% rounded up, and takes the median offset. Even-sized sets use the midpoint of the two middle values. Later estimates use 20% new weight, rising to 80% for changes over 100 ms.
+
+## Scheduling and late starts
+
+The web client's adaptive burst publishes median **round-trip** milliseconds in `sync:stats.latency` and interquartile RTT spread in `jitter`. The UI graph estimates one-way time as RTT divided by two for display only. The server considers non-blocked participants and uses the largest valid budget from [PlaybackTiming.ts](../dev/syncbeats-server/src/core/PlaybackTiming.ts).
+
+```text
+leadMs       = clamp(ceil(max(RTT + 2 × jitter + 200)), 800, 2500)
+atEpoch      = serverNowMs + leadMs
+startEpoch   = atEpoch - 1000 × fromPositionSeconds
+positionSec  = max(fromPositionSeconds, (serverNowMs - startEpoch) / 1000)
+renderLead   = (atEpoch - estimatedServerNowMs) / 1000 - outputLatencySeconds
+graphStart   = context.currentTime + max(0, renderLead)
+bufferOffset = min(duration, fromPositionSeconds + max(0, -renderLead))
+```
+
+The default lead is 800 ms with no valid stats. It budgets command delivery after readiness. A seek to 30 seconds with 800 ms remaining holds at 30 seconds until launch. A device that finishes decoding 200 ms late with 20 ms output compensation starts immediately at 30.220 seconds. Unlock and deferred decode preserve the original schedule. Output compensation includes the manual adjustment and is applied once in the render calculation. See [measurements and test commands](PERFORMANCE.md).
 
 ## What path asymmetry means numerically
 
@@ -79,15 +94,10 @@ calibration error.
 6. Keep output latency compensation in the render-position comparison. It is a
    device-side concern and must not be confused with network clock offset.
 7. Spatial-audio playback and the `spatial:update` socket mutation are disabled
-   while the feature is labeled Beta / Coming soon; the dormant room model is
-   retained so the feature can return behind a deliberate re-enable.
+   while the feature is labeled Beta / Coming soon. Room snapshots keep an
+   empty `spatial` array for compatibility with existing clients.
 
-This policy reduces periodic browser wakeups and probe traffic. If there are
-`N` active devices, four to five pings per 10–20 second interval produce about
-`0.2–0.7 × N` ping requests per second on average, instead of roughly
-`3–4 × N` in the old fastest tier (20 samples around every 4 seconds). Slower
-old tiers already probed less often. These are probe counts, not measured VM
-capacity or battery benchmarks.
+Periodic bursts target about 0.2–0.7 probes per device per second before accounting for burst duration. The sample-count smoother retains fractional progress so it can reach four probes on a poor link. The visible network graph adds one probe every five seconds, or up to four per second in device detail, with at most one graph probe pending. Join, visibility changes and new schedules can trigger extra bursts. These are configured rates, not capacity measurements.
 
 ## Architecture choices
 
@@ -95,7 +105,7 @@ capacity or battery benchmarks.
 
 Keep this as the reliable default. The VM handles room membership, queue state,
 and small clock/playback packets; media bytes remain on the existing delivery
-paths. Regional RTT is the limiting factor, not server CPU. Do not add a
+paths. Measure regional RTT, event-loop delay, database waits and queue broadcast size under load. Do not add a
 continuous server-side correction loop.
 
 ### Next: region-near control/time edges
