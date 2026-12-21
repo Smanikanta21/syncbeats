@@ -13,7 +13,11 @@ import type { Participant } from "./types";
 export function getDeviceIcon(name: string, type?: string): LucideIcon {
   const n = (name || "").toLowerCase();
 
-  if (n.includes("iphone") || n.includes("android") || n.includes("ipad") || n.includes("phone")) return Smartphone;
+  // Desktop-mode iPad UAs contain both Macintosh and the explicit iPad hint.
+  if (type?.toLowerCase().includes("ipad") || n.includes("ipad") || n.includes("tablet") || type === "tablet") return Tablet;
+  if (type?.toLowerCase().includes("iphone")) return Smartphone;
+
+  if (/\b(iphone|android|phone|pixel|samsung|galaxy|sm-[a-z]\d[a-z0-9-]*|oneplus|redmi|poco|oppo|vivo|realme|motorola|moto|huawei|honor|nokia|xperia|zenfone|nothing phone|tecno|infinix)\b/.test(n)) return Smartphone;
   if (n.includes("mac") || n.includes("windows") || n.includes("linux") || n.includes("laptop")) return Laptop;
 
   switch (type) {
@@ -38,8 +42,8 @@ export function getFriendlyDeviceName(
   const n = (name || "").toLowerCase();
   const f = (fallback || "").toLowerCase();
 
-  if (n.includes("iphone") || f.includes("iphone")) return "iPhone";
   if (n.includes("ipad") || f.includes("ipad")) return "iPad";
+  if (n.includes("iphone") || f.includes("iphone")) return "iPhone";
   if (n.includes("mac") || f.includes("mac") || f.includes("macos")) return "Mac";
   if (n.includes("windows") || f.includes("windows") || f.includes("win")) return short ? "Windows" : "Windows PC";
   if (n.includes("android") || f.includes("android")) return "Android";

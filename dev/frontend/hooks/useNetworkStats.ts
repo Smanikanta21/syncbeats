@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useCallback } from "react";
+import { probeClock, estimateClockSample } from "../lib/syncClock";
 import { getSocket } from "../lib/socket";
 import { classifyQuality } from "./useAdaptiveSync";
 
@@ -34,7 +35,7 @@ export interface NetworkStats {
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-const PING_INTERVAL_MS   = 1000;   // ping once per second for real-time stats
+const PING_INTERVAL_MS   = 5000;   // idle graph refresh
 const MAX_HISTORY        = 240;    // keep 240 samples (supports 1 min of 250ms pings)
 const STORAGE_KEY        = "syncbeats:netStats";
 const RTT_TIMEOUT_MS     = 2000;   // discard pings slower than 2s
@@ -54,9 +55,8 @@ export function qualityColor(q: NetworkStats["quality"]): string {
 
 // ── Hook ────────────────────────────────────────────────────────────────────
 
-export function useNetworkStats(enabled: boolean = true, fastPing: boolean = false, roomId?: string): NetworkStats {
+export function useNetworkStats(enabled: boolean = true, fastPing: boolean = false): NetworkStats {
   const socket = getSocket();
-  const seqRef = useRef(0);
   const lastLatencyRef = useRef<number | null>(null);
   const historyRef = useRef<NetworkSample[]>([]);
   const [stats, setStats] = useState<NetworkStats>({
@@ -122,37 +122,20 @@ export function useNetworkStats(enabled: boolean = true, fastPing: boolean = fal
       quality, history: hist.slice(), hasData: true,
     });
 
-    if (roomId && socket.connected) {
-      socket.emit("sync:stats", { roomId, latency, jitter });
-    }
-  }, [roomId, socket]);
+    // Only adaptive bursts publish room RTT. This graph displays RTT / 2 locally.
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
-
-
-    const doPing = () => {
-      if (!socket.connected) return;
-      const seq = ++seqRef.current;
-      const t0 = Date.now();
-
-      const timeout = setTimeout(() => {
-        socket.off("sync:pong", onPong);
-      }, RTT_TIMEOUT_MS);
-
-      const onPong = ({ t1, seq: pongSeq }: { t1: number; seq?: number }) => {
-        clearTimeout(timeout);
-        socket.off("sync:pong", onPong);
-        if (pongSeq !== undefined && pongSeq !== seq) return;
-
-        const t3 = Date.now();
-        const rtt = t3 - t0;
-        const offset = t1 - (t0 + t3) / 2;
-        addSample(rtt, offset);
-      };
-
-      socket.on("sync:pong", onPong);
-      socket.emit("sync:ping", { t0, seq });
+    const controller = new AbortController();
+    let pending = false;
+    const doPing = async () => {
+      if (pending || !socket.connected || document.hidden) return;
+      pending = true;
+      const probe = await probeClock(socket, RTT_TIMEOUT_MS, controller.signal);
+      pending = false;
+      const { rttMs, offsetMs } = estimateClockSample(probe);
+      if (!controller.signal.aborted && Number.isFinite(offsetMs) && rttMs >= 0) addSample(rttMs, offsetMs);
     };
 
     const intervalMs = fastPing ? 250 : PING_INTERVAL_MS;
@@ -161,6 +144,7 @@ export function useNetworkStats(enabled: boolean = true, fastPing: boolean = fal
     doPing(); // fire immediately
 
     return () => {
+      controller.abort();
       clearInterval(pingTimer);
       clearInterval(persistTimer);
       persist(); // save on unmount

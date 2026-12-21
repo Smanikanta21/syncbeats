@@ -8,10 +8,13 @@ import { HybridRelay } from './HybridRelay';
 
 import { UserRepository } from '../auth/UserRepository';
 import { registerAccountUpdates } from '../library/AccountUpdates';
+import { RoomAutoplayService } from '../core/RoomAutoplayService';
+import prisma from '../db/prisma';
 import {
   JoinPayload, LeavePayload, SeekPayload, PingPayload, RoomSnapshot, SetParticipantVolumePayload, ChatMessage, RepeatMode
 } from '../types';
 import { roomCodeLookupError, logErrorToFile } from '../utils/errorHandler';
+import { ytId } from '../utils/youtube';
 
 function emitSafeError(socket: Socket, err: unknown, source: string, payload?: unknown): void {
   // Always logged — a non-internal error is still a failure worth a trail.
@@ -24,6 +27,7 @@ export class SocketHandler {
   private userRepo: UserRepository = new UserRepository();
   private readonly persistence: RoomPersistence;
   private readonly hybrid: HybridRelay;
+  private readonly autoplayService: RoomAutoplayService;
 
   constructor(
     private io:          Server,
@@ -31,6 +35,7 @@ export class SocketHandler {
     private roomRepo:    RoomRepository,
   ) {
     this.hybrid = new HybridRelay(io, roomManager);
+    this.autoplayService = new RoomAutoplayService(roomManager, prisma);
     this.persistence = new RoomPersistence(
       (roomId, state) => this.roomRepo.savePlaybackState(roomId, state),
       (roomId, error) => logErrorToFile(error, { source: 'Room persistence: ' + roomId }),
@@ -107,6 +112,7 @@ export class SocketHandler {
       this.io.to(roomId).emit('room:queueChanged', {
         roomId, roomInstanceId: snap?.roomInstanceId, queue, queueVersion: snap?.queueVersion,
         nextTrack: snap?.nextTrack, shuffle: snap?.shuffle, repeatMode: snap?.repeatMode,
+        autoplay: snap?.autoplay,
       });
 
       const room = this.roomManager.get(roomId);
@@ -116,6 +122,12 @@ export class SocketHandler {
           queue: room.getQueueState(),
         });
       }
+    });
+
+    this.roomManager.on('room:needAutoplay', ({ roomId, seedTrack }: { roomId: string; seedTrack?: any }) => {
+      void this.autoplayService.handleNeedAutoplay(roomId, seedTrack).catch(err => {
+        logErrorToFile(err, { source: `Room autoplay: ${roomId}` });
+      });
     });
 
     this.roomManager.on('playback:schedule', (payload: any) => {
@@ -155,7 +167,7 @@ export class SocketHandler {
 
     // ── Room management ──────────────────────────────────────────────────
 
-    socket.on('room:join', async ({ roomId, displayName, userId, deviceId, deviceName, isReady = false }: JoinPayload) => {
+    socket.on('room:join', async ({ roomId, displayName, userId, deviceId, deviceName, deviceType, isReady = false }: JoinPayload) => {
       try {
         // The room code is checked against the DB on EVERY join, before getOrCreate.
         // The old code only checked when the in-memory room looked untouched, so a
@@ -169,6 +181,7 @@ export class SocketHandler {
         }
 
         const dbRoom = await this.roomRepo.findById(roomId);
+        if (!socket.connected) return;
         if (!dbRoom || dbRoom.ended_at) {
           this.roomManager.remove(roomId);
           socket.emit('room:notFound', {
@@ -200,6 +213,8 @@ export class SocketHandler {
           : undefined;
         const participantDeviceName = reportedDeviceName || registeredDeviceName;
         socket.data.deviceName = participantDeviceName;
+        const participantDeviceType = ['tablet', 'mobile', 'laptop', 'desktop'].includes(deviceType || '') ? deviceType : undefined;
+        socket.data.deviceType = participantDeviceType;
         const room = this.roomManager.getOrCreate(roomId);
 
         // Allow multiple devices per user. Duplicate socket joins will simply overwrite in the Map.
@@ -247,6 +262,7 @@ export class SocketHandler {
 
         if (room.getIsPrivate() && roomHasActiveHost && !isHost && !room.hasParticipant(socket.id)) {
           const hasJoinedBefore = await this.roomRepo.hasParticipantPreviouslyJoined(roomId, socket.data.userId);
+          if (!socket.connected) return;
           if (!hasJoinedBefore) {
             socket.emit('room:joinPendingApproval', { roomId });
             const hostSockets = room.snapshot().participants.filter((p: any) => p.userId === snapshot.hostId);
@@ -268,7 +284,7 @@ export class SocketHandler {
 
         socket.join(roomId);
         this.roomManager.trackSocket(socket.id, roomId);
-        room.addParticipant({ socketId: socket.id, displayName, userId: socket.data.userId, deviceId: socket.data.deviceId, deviceName: participantDeviceName, joinedAt: Date.now(), isReady, volume: 100 });
+        room.addParticipant({ socketId: socket.id, displayName, userId: socket.data.userId, deviceId: socket.data.deviceId, deviceName: participantDeviceName, joinedAt: Date.now(), isReady, volume: 100, outputDeviceType: participantDeviceType });
         socket.emit('room:snapshot', room.snapshot());
         socket.emit('room:chat_history', { roomId, messages: room.getChatHistory() });
         console.log(`[Room ${roomId}] ${displayName} (${socket.id}) joined`);
@@ -306,7 +322,7 @@ export class SocketHandler {
 
       targetSocket.join(roomId);
       this.roomManager.trackSocket(targetSocketId, roomId);
-      room.addParticipant({ socketId: targetSocketId, displayName, userId: targetSocket.data.userId, deviceId: targetSocket.data.deviceId, deviceName: targetSocket.data.deviceName, joinedAt: Date.now(), isReady: false, volume: 100 });
+      room.addParticipant({ socketId: targetSocketId, displayName, userId: targetSocket.data.userId, deviceId: targetSocket.data.deviceId, deviceName: targetSocket.data.deviceName, joinedAt: Date.now(), isReady: false, volume: 100, outputDeviceType: targetSocket.data.deviceType });
       targetSocket.emit('room:joinApproved');
       targetSocket.emit('room:snapshot', room.snapshot());
       console.log(`[Room ${roomId}] Host approved ${displayName} (${targetSocketId})`);
@@ -344,10 +360,23 @@ export class SocketHandler {
       }
     });
 
-    socket.on('room:updateDevice', ({ roomId, deviceName, deviceType }: { roomId: string, deviceName?: string, deviceType?: string }) => {
-      const room = this.roomManager.get(roomId);
+    socket.on('room:updateDevice', (payload?: { roomId?: unknown; deviceName?: unknown; deviceType?: unknown; audioOutputs?: unknown }) => {
+      if (typeof payload?.roomId !== 'string' || !socket.rooms.has(payload.roomId)) return;
+      const room = this.roomManager.get(payload.roomId);
       if (!room) return;
-      room.updateParticipantDevice(socket.id, deviceName, deviceType);
+      room.updateParticipantDevice(socket.id, payload.deviceName, payload.deviceType, payload.audioOutputs);
+    });
+
+    socket.on('room:setAudioOutputVolume', (payload?: { roomId?: unknown; targetSocketId?: unknown; outputId?: unknown; volume?: unknown }) => {
+      if (typeof payload?.roomId !== 'string' || !socket.rooms.has(payload.roomId) ||
+          typeof payload.targetSocketId !== 'string' || typeof payload.outputId !== 'string' ||
+          typeof payload.volume !== 'number' || !Number.isFinite(payload.volume)) return;
+      const room = this.roomManager.get(payload.roomId);
+      if (!room?.hasParticipant(socket.id) || !room.hasControllableAudioOutput(payload.targetSocketId, payload.outputId)) return;
+      this.io.to(payload.targetSocketId).emit('room:audioOutputVolume', {
+        roomId: payload.roomId, outputId: payload.outputId,
+        volume: Math.round(Math.min(100, Math.max(0, payload.volume))),
+      });
     });
 
     socket.on('device:register', ({ deviceKey }: { deviceKey: string }) => {
@@ -454,6 +483,13 @@ export class SocketHandler {
       room.setRepeatMode(repeatMode);
     });
 
+    socket.on('room:toggleAutoplay', ({ roomId, autoplay }: { roomId: string; autoplay: boolean }) => {
+      const room = this.roomManager.get(roomId);
+      if (room?.hasParticipant(socket.id) && typeof autoplay === 'boolean') {
+        room.setAutoplay(autoplay);
+      }
+    });
+
     socket.on('room:reset', async ({ roomId }: { roomId: string }) => {
       const room = this.requireRoom(socket, roomId);
       if (!room) return;
@@ -498,12 +534,12 @@ export class SocketHandler {
       console.log(`[Room ${roomId}] ${socket.id} is ready: ${isReady}`);
     });
 
-    socket.on('playback:blocked', ({ roomId, blocked }: { roomId: string; blocked: boolean }) => {
+    socket.on('playback:blocked', ({ roomId, blocked, muted }: { roomId: string; blocked: boolean; muted?: boolean }) => {
       const room = this.roomManager.get(roomId);
       if (!room) return;
 
-      room.setParticipantBlocked(socket.id, blocked);
-      console.log(`[Room ${roomId}] ${socket.id} is blocked: ${blocked}`);
+      room.setParticipantBlocked(socket.id, !!blocked, !!muted);
+      console.log(`[Room ${roomId}] ${socket.id} is blocked: ${blocked} (muted: ${!!muted})`);
     });
 
     // ── Peer-to-Peer file sharing relays via WebSockets ──────────────────────
@@ -520,6 +556,7 @@ export class SocketHandler {
 
     // Step 3: requester asks the specific seeder (or broadcasts) for chunks
     socket.on('track:request_file', ({ roomId, trackUrl }: { roomId: string; trackUrl: string }) => {
+      if (ytId(trackUrl)) return;
       // Broadcast to everyone else in the room (excludes the sender) to find who has this file
       socket.to(roomId).emit('track:request_file', { requesterSocketId: socket.id, roomId, trackUrl });
     });
@@ -527,6 +564,7 @@ export class SocketHandler {
     // Step 4: seeder sends chunks — always direct-to-target for minimum latency
     // targetSocketId is always provided by the optimized seeder. roomId fallback kept for old clients.
     socket.on('track:send_chunk', ({ roomId, targetSocketId, trackUrl, chunkIndex, totalChunks, data }: any, callback?: () => void) => {
+      if (ytId(trackUrl)) { callback?.(); return; }
       if (targetSocketId) {
         // Fast path: direct unicast to requester only. No room broadcast.
         this.io.to(targetSocketId).emit('track:receive_chunk', { trackUrl, chunkIndex, totalChunks, data });
@@ -631,9 +669,10 @@ export class SocketHandler {
 
     // ── NTP sync ─────────────────────────────────────────────────────────
 
-    socket.on('sync:ping', ({ t0, seq }: PingPayload) => {
-      const now = Date.now();
-      socket.emit('sync:pong', { t0, t1: now, t2: now, seq });
+    socket.on('sync:ping', (ping: PingPayload) => {
+      const t1 = Date.now();
+      if (!Number.isFinite(ping?.t0) || (ping.seq !== undefined && !Number.isSafeInteger(ping.seq))) return;
+      socket.emit('sync:pong', { t0: ping.t0, t1, t2: Date.now(), seq: ping.seq });
     });
 
     // Low-volume per-device evidence remains available when REST telemetry is empty.
@@ -647,12 +686,32 @@ export class SocketHandler {
       console.info('[SyncDiagnostic]', JSON.stringify({ socketId: socket.id, ...report }));
     });
 
-    socket.on('sync:stats', ({ roomId, latency, jitter }: { roomId: string, latency: number, jitter: number }) => {
+    socket.on('sync:stats', (payload?: {
+      roomId: string;
+      latency: number;
+      jitter: number;
+      nativeTelemetry?: {
+        network?: { rttMS: number; jitterMS: number };
+        playback?: { epoch: number; errorMS: number };
+      };
+    }) => {
+      if (typeof payload?.roomId !== 'string' || !socket.rooms.has(payload.roomId)) return;
+      const { roomId, latency, jitter, nativeTelemetry } = payload;
       const room = this.roomManager.get(roomId);
-      if (!room) return;
-      room.updateParticipantStats(socket.id, latency, jitter);
-      // Broadcast this lightweight payload to other users in the room
-      socket.to(roomId).emit('room:participantStats', { socketId: socket.id, latency, jitter });
+      if (!room?.updateParticipantStats(socket.id, latency, jitter)) return;
+      const stats: { socketId: string; latency: number; jitter: number; nativeTelemetry?: typeof nativeTelemetry } =
+        { socketId: socket.id, latency, jitter };
+      const network = nativeTelemetry?.network;
+      const playback = nativeTelemetry?.playback;
+      if (network && Number.isFinite(network.rttMS) && network.rttMS >= 0 && network.rttMS <= 5_000 &&
+          Number.isFinite(network.jitterMS) && network.jitterMS >= 0 && network.jitterMS <= 5_000) {
+        stats.nativeTelemetry = { network: { rttMS: network.rttMS, jitterMS: network.jitterMS } };
+        if (playback && Number.isFinite(playback.epoch) && playback.epoch >= 0 && playback.epoch <= 1e14 &&
+            Number.isFinite(playback.errorMS) && Math.abs(playback.errorMS) <= 120_000) {
+          stats.nativeTelemetry.playback = { epoch: playback.epoch, errorMS: playback.errorMS };
+        }
+      }
+      socket.to(roomId).volatile.emit('room:participantStats', stats);
     });
 
     // Spatial audio is parked as a beta. Keep the event name reserved so stale

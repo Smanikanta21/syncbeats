@@ -415,7 +415,7 @@ export function createFluidSim(canvas: HTMLCanvasElement, initial: Quality): Flu
     gl!.useProgram(p.prog);
     gl!.uniform1i(p.uniforms.uTexture!, dye.read.attach(0));
     gl!.uniform1f(p.uniforms.uIntensity!, intensity);
-    gl!.uniform1f(p.uniforms.uVignette!, 1);
+    gl!.uniform1f(p.uniforms.uVignette!, 0.35);
     gl!.bindFramebuffer(gl!.FRAMEBUFFER, null);
     gl!.clearColor(0, 0, 0, 0);
     gl!.clear(gl!.COLOR_BUFFER_BIT);

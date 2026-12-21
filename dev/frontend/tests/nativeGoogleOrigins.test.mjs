@@ -124,6 +124,8 @@ function mountAuthProvider(f) {
         };
         case '../lib/socket': return {};
         case '../lib/accountUpdates': return {};
+        case '../hooks/useAccountSync': return { useAccountSync: () => {} };
+        case '../hooks/useAccountRevalidation': return { useAccountRevalidation: () => {} };
         default: throw new Error('Unexpected auth import ' + name);
       }
     },
@@ -135,7 +137,7 @@ function mountAuthProvider(f) {
 }
 
 for (const client of ['android', 'apple']) {
-  test('root AuthProvider sends ' + client + ' Google returns to the app before web login or popup handling', async () => {
+  test('root AuthProvider routes ' + client + ' Google returns to native sign-in before web login or popup handling', async () => {
     const f = fixture();
     const attempt = { ...flow, client };
     f.api.startNativeGoogle(attempt);
@@ -143,13 +145,11 @@ for (const client of ['android', 'apple']) {
     f.window.opener = {};
     const auth = mountAuthProvider(f);
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests.length, 0);
     assert.deepEqual(auth.webLogins, []);
     assert.deepEqual(auth.popupMessages, []);
-    assert.equal(f.result().pathname, '/auth/native/return');
-    assert.equal(f.result().searchParams.get('client'), client);
-    const callback = new URL(f.api.nativeGoogleReturnLink(Object.fromEntries(f.result().searchParams)));
-    assert.equal(callback.protocol, client === 'android' ? 'syncbeats-android:' : 'syncbeats:');
+    assert.equal(f.result().pathname, '/auth/native');
+    assert.equal(new URLSearchParams(f.result().hash.slice(1)).get('state'), f.api.nativeGoogleState(attempt));
   });
 }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { currentBrowserDevice } from "../lib/browserDevice";
+import { browserDeviceAnnouncement, currentBrowserDevice } from "../lib/browserDevice";
 
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { useAdaptiveSync, NetworkQuality } from './useAdaptiveSync';
@@ -9,7 +9,7 @@ import { startPlaybackSyncLoop } from '../lib/playbackSyncLoop';
 import { useSyncTelemetry } from './useSyncTelemetry';
 import { getSocket } from '../lib/socket';
 import { roomJoinRetry } from '../lib/roomJoinRetry';
-import { roomsApi, historyApi, RoomDetailsResponse, getDeviceId } from '../lib/api';
+import { roomsApi, historyApi, recommendationApi, RoomDetailsResponse, getDeviceId } from '../lib/api';
 import { RoomSnapshot, PlaybackState, Participant, TrackQueueItem, DeviceSpatialState, PlaybackSchedulePayload, PlaybackPausePayload, type TrackActivity } from '../lib/types';
 import { useAudio } from '../context/AudioContext';
 import { useTrackPrefetcher, type PrefetchState } from './useTrackPrefetcher';
@@ -20,7 +20,7 @@ import { isSameTrack } from '../lib/trackIdentity';
 import { applyQueueUpdate, normalizeRoomSnapshot, type QueueUpdate } from '../lib/roomState';
 import { resolvePlayableTrack } from '../lib/trackDownload';
 import { updateTransferActivities, visibleTransferActivity } from '../lib/transferActivity';
-import { estimateClockSample, selectClockOffset } from '../lib/syncClock';
+import { estimateClockSample, selectClockOffset, probeClock } from '../lib/syncClock';
 
 interface UseRoomOptions {
   roomId:      string;
@@ -61,6 +61,17 @@ interface UseRoomReturn {
   notifyHost:   () => void;
   resetRoom:    () => void;
   removeFromQueue: (itemId: string) => void;
+  jumpToTrack: (trackId: string) => void;
+  toggleShuffle: () => void;
+  toggleRepeat: () => void;
+  toggleAutoplay: () => void;
+  playOnThisDevice: boolean;
+  setPlayOnThisDevice: (enabled: boolean) => void;
+  localOnlyMode: boolean;
+  setLocalOnlyMode: (enabled: boolean) => void;
+  enqueueLocalTrack: (track: { trackUrl: string; title: string; artist?: string; thumbnail?: string; metadataSource?: 'library' }, playNow: boolean) => void;
+  reorderLocalQueue: (itemId: string, newIndex: number) => void;
+  clearLocalQueue: () => void;
   syncInFlightRef: React.MutableRefObject<boolean>;
   hasClockSync: React.MutableRefObject<boolean>;
   /** Current network quality tier for this device — updates reactively */
@@ -94,6 +105,13 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
   const [lastError,    setLastError]    = useState<string | null>(null);
   const [notFoundReason, setNotFoundReason] = useState<string | null>(null);
   const [isReconnecting, setIsReconnecting] = useState(false);
+  const [playOnThisDevice, setPlayOnThisDeviceState] = useState(true);
+  const playOnThisDeviceRef = useRef(true);
+  const [localOnlyMode, setLocalOnlyModeState] = useState(false);
+  const localOnlyModeRef = useRef(false);
+  const localPrefetchingAutoplayRef = useRef(false);
+  const localRecentAutoplayRef = useRef<string[]>([]);
+  const localQueueCounterRef = useRef(0);
   const [pendingRequests, setPendingRequests] = useState<{ socketId: string, displayName: string, isNudge?: boolean, userId?: string }[]>([]);
   const [currentSocketId, setCurrentSocketId] = useState<string | null>(() => socket.id ?? null);
   const [clockOffset,  setClockOffset]  = useState(0);
@@ -151,7 +169,6 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     lastBurstRttsRef,
   });
 
-  const seqRef = useRef(0);
   const syncInFlightRef = useRef(false);
   const hasClockSync = useRef(false);
   const reportedBlockedRef = useRef<boolean | null>(null);
@@ -249,6 +266,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
   }, [roomId, socket, publishIncoming]);
 
   const applyRoomDetails = useCallback((details: RoomDetailsResponse) => {
+    if (localOnlyModeRef.current) return;
     let snap: RoomSnapshot | null = null;
     let parts: Participant[] = [];
 
@@ -319,29 +337,6 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     }
   }, [roomId, socket, getTrackTitle, loadAndSetTrack, setSnapshot]);
 
-  const pingOnce = useCallback((seq: number) => new Promise<{ t0: number; t1: number; t2: number; t3: number; elapsedMs: number }>((resolve) => {
-    const t0 = Date.now();
-    const perf0 = performance.now();
-    const timeout = window.setTimeout(() => {
-      socket.off('sync:pong', onPong);
-      const elapsedMs = performance.now() - perf0;
-      resolve({ t0, t1: Number.NaN, t2: Number.NaN, t3: t0 + elapsedMs, elapsedMs });
-    }, 1000);
-
-    const onPong = ({ t1, t2, seq: pongSeq }: { t1: number; t2: number; seq?: number }) => {
-      if (pongSeq !== seq) return;
-      window.clearTimeout(timeout);
-      socket.off('sync:pong', onPong);
-      // Reconstruct receive wall-time from monotonic elapsed time. This keeps
-      // OS clock corrections during an in-flight ping out of the offset math.
-      const elapsedMs = performance.now() - perf0;
-      resolve({ t0, t1, t2, t3: t0 + elapsedMs, elapsedMs });
-    };
-
-    socket.on('sync:pong', onPong);
-    socket.emit('sync:ping', { t0, seq });
-  }), [socket]);
-
   const runNtpBurst = useCallback((): Promise<void> => {
     if (!socket.connected) return Promise.resolve();
     if (ntpPromiseRef.current) return ntpPromiseRef.current;
@@ -355,8 +350,8 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     const rttSamples:    number[] = []; // ALL rtts (including rejected) for quality classification
 
     for (let i = 0; i < p.NTP_SAMPLE_COUNT; i++) {
-      const seq = ++seqRef.current;
-      const { t0, t1, t2, t3, elapsedMs } = await pingOnce(seq);
+      if (generation !== connectionGenerationRef.current || !socket.connected) return;
+      const { t0, t1, t2, t3, elapsedMs } = await probeClock(socket, 1000);
       if (generation !== connectionGenerationRef.current || !socket.connected) return;
       const sample = estimateClockSample({ t0, t1, t2, t3 });
       const validServerSample = Number.isFinite(t1) && Number.isFinite(t2) && Number.isFinite(sample.rttMs) && sample.rttMs >= 0;
@@ -365,7 +360,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       if (validServerSample) {
         offsetSamples.push(sample);
       }
-      await new Promise(r => setTimeout(r, p.NTP_PING_GAP_MS));
+      if (i + 1 < p.NTP_SAMPLE_COUNT) await new Promise(r => setTimeout(r, p.NTP_PING_GAP_MS));
     }
 
     if (generation !== connectionGenerationRef.current || !socket.connected) return;
@@ -402,7 +397,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     });
     ntpPromiseRef.current = work;
     return work;
-  }, [pingOnce, reportBurst, roomId, socket, sync]); // paramsRef is a stable ref, not listed
+  }, [reportBurst, roomId, socket, sync]); // paramsRef is a stable ref, not listed
 
   // NTP resync — self-scheduling so the interval dynamically follows paramsRef.
   // Each burst schedules the next one after it finishes, reading the current
@@ -452,7 +447,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
   // timer avoids waking mobile browsers 20 times per second for tiny errors.
   useEffect(() => {
     return startPlaybackSyncLoop({
-      correctDrift: () => sync.correctDrift(),
+      correctDrift: () => { if (!localOnlyModeRef.current) sync.correctDrift(); },
       isPlaying: () => audioRef.current.isPlaying,
       getIntervalMs: () => paramsRef.current.DRIFT_CHECK_INTERVAL_MS,
     });
@@ -492,6 +487,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     let stopJoinRetries: (() => void) | undefined;
 
     const handleConnect = () => {
+      if (localOnlyModeRef.current) return;
       connectionGenerationRef.current++;
       ntpPromiseRef.current = null;
       joinedRef.current = false;
@@ -511,7 +507,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       stopJoinRetries = roomJoinRetry(() => {
         if (!cancelled && socket.connected && !joinedRef.current) {
           socket.emit('room:join', {
-            roomId, displayName, userId, deviceId: getDeviceId(), isReady: false,
+            roomId, displayName, userId, deviceId: getDeviceId(), deviceType: currentBrowserDevice().type, isReady: false,
           });
         }
       });
@@ -520,6 +516,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
 
     const handleDisconnect = () => {
       stopJoinRetries?.();
+      if (localOnlyModeRef.current) return;
       connectionGenerationRef.current++;
       ntpPromiseRef.current = null;
       joinedRef.current = false;
@@ -534,7 +531,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     socket.on('disconnect', handleDisconnect);
 
     const applySnapshot = (snap: RoomSnapshot, isJoin = false) => {
-      if (cancelled || snap.roomId !== roomId) return;
+      if (cancelled || localOnlyModeRef.current || snap.roomId !== roomId) return;
       const previous = snapshotRef.current;
       if (!isJoin && !joinedRef.current) return;
       if (!isJoin && previous?.roomInstanceId && snap.roomInstanceId && previous.roomInstanceId !== snap.roomInstanceId) return;
@@ -570,7 +567,14 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
         sync.reconcile(snap);
       }
       const myParticipant = snap.participants.find(p => p.socketId === socket.id);
-      if (snap.trackUrl && !myParticipant?.isReady && audioRef.current.isReadyForTrack(snap.trackUrl)) setReady(true);
+      if (!playOnThisDeviceRef.current) {
+        if (isJoin || !myParticipant?.isMuted) {
+          reportedBlockedRef.current = true;
+          socket.emit('playback:blocked', { roomId, blocked: true, muted: true });
+        }
+      } else if (snap.trackUrl && !myParticipant?.isReady && audioRef.current.isReadyForTrack(snap.trackUrl)) {
+        setReady(true);
+      }
       if (snap.isPlaying && snap.startEpoch != null && !pauseOnRejoinRef.current && (isJoin || before !== sync.getGen())) {
         const gen = sync.getGen();
         const connection = connectionGenerationRef.current;
@@ -613,9 +617,8 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       applySnapshot(snap, true);
       const browserDevice = currentBrowserDevice();
       const ownDevice = snap.participants.find(p => p.socketId === socket.id);
-      if (browserDevice.name === 'iPad' && (!ownDevice?.outputDeviceName || /^(Mac|Macintosh|Default|Default Output)$/i.test(ownDevice.outputDeviceName))) {
-        socket.emit('room:updateDevice', { roomId, deviceName: 'iPad', deviceType: 'tablet' });
-      }
+      const announcement = browserDeviceAnnouncement(browserDevice, ownDevice);
+      if (ownDevice && announcement) socket.emit('room:updateDevice', { roomId, ...announcement });
       if (firstJoin) window.dispatchEvent(new CustomEvent('syncbeats:welcome-burst'));
     };
     const handleStateChanged = (raw: unknown) => {
@@ -626,7 +629,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     socket.on('room:stateChanged', handleStateChanged);
 
     const refreshOnReturn = () => {
-      if (document.visibilityState !== 'visible') return;
+      if (localOnlyModeRef.current || document.visibilityState !== 'visible') return;
       sync.resetClockBaseline();
       if (!socket.connected) { socket.connect(); return; }
       if (joinedRef.current) {
@@ -657,18 +660,20 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     };
     socket.on('room:participantJoined', handleParticipantJoined);
 
+    const handleStats = (stats: Pick<Participant, 'socketId' | 'latency' | 'jitter'>) => {
+      setParticipants(prev => prev.map(p => p.socketId === stats.socketId
+        ? { ...p, latency: stats.latency, jitter: stats.jitter } : p));
+    };
+    socket.on('room:participantStats', handleStats);
+
     const handleParticipantLeft = (socketId: string) => {
-      setParticipants(prev => {
-        const leaving = prev.find(x => x.socketId === socketId);
-        if (leaving && leaving.socketId !== socket.id) {
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent("syncbeats:room-activity", {
-              detail: { type: "leave", displayName: leaving.displayName }
-            }));
-          }
-        }
-        return prev.filter(x => x.socketId !== socketId);
-      });
+      const leaving = snapshotRef.current?.participants.find(p => p.socketId === socketId);
+      if (leaving && socketId !== socket.id) {
+        window.dispatchEvent(new CustomEvent("syncbeats:room-activity", {
+          detail: { type: "leave", displayName: leaving.displayName }
+        }));
+      }
+      setParticipants(prev => prev.filter(p => p.socketId !== socketId));
       // Clean up stale deviceSyncProgress for departed socket
       setDeviceSyncProgress(prev => {
         if (!(socketId in prev)) return prev;
@@ -741,7 +746,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     socket.on('room:trackSet', handleTrackSet);
 
     const handleQueueChangedNew = (update: QueueUpdate) => {
-      if (joinedRef.current) setSnapshot(prev => applyQueueUpdate(prev, update));
+      if (!localOnlyModeRef.current && joinedRef.current) setSnapshot(prev => applyQueueUpdate(prev, update));
     };
     socket.on('room:queueChanged', handleQueueChangedNew);
 
@@ -787,7 +792,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     const handleRoomKicked = ({ reason }: { reason?: string } = {}) => {
       console.warn('[Room] Kicked from room:', reason);
       joinedRef.current = false;
-      socket.disconnect();
+      if (socket.connected) socket.emit('room:leave', { roomId });
       setJoinStatus('denied');
 
     };
@@ -846,13 +851,13 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     socket.on('error', handleError);
 
     const handleOnline = () => {
-      if (authLoading || cancelled) return;
+      if (authLoading || cancelled || localOnlyModeRef.current) return;
       if (socket.connected) handleConnect();
       else socket.connect();
     };
     window.addEventListener('online', handleOnline);
 
-    if (!authLoading) {
+    if (!authLoading && !localOnlyModeRef.current) {
       if (socket.connected) handleConnect();
       else socket.connect();
     }
@@ -884,6 +889,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       socket.off('room:snapshot', handleSnapshot);
       socket.off('room:stateChanged', handleStateChanged);
       socket.off('room:participantJoined', handleParticipantJoined);
+      socket.off('room:participantStats', handleStats);
       socket.off('room:participantLeft', handleParticipantLeft);
       socket.off('room:trackSet', handleTrackSet);
       socket.off('room:reset', handleRoomReset);
@@ -903,9 +909,218 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     };
   }, [applyRoomDetails, roomId, connectionAttempt, displayName, userId, authLoading, socket, runNtpBurst, getTrackTitle, loadAndSetTrack, setReady, setSnapshot, sync]);
 
+  const startLocalPlayback = useCallback((trackUrl: string | null, title: string, artist: string, fromPosition = 0, shouldPlay = true) => {
+    if (!trackUrl) {
+      loadAndSetTrack(null, '');
+      return;
+    }
+    loadAndSetTrack(trackUrl, title, artist);
+    if (shouldPlay && playOnThisDeviceRef.current) {
+      const now = Date.now();
+      const instanceId = `local-play-${now}-${++localQueueCounterRef.current}`;
+      void audioRef.current.scheduleStart({
+        roomId,
+        playbackInstanceId: instanceId,
+        startEpoch: now - fromPosition * 1000,
+        fromPosition,
+        atEpoch: now + 50,
+        trackUrl,
+      }, 0);
+    } else {
+      audioRef.current.pauseAt(fromPosition);
+    }
+  }, [loadAndSetTrack, roomId]);
+
+  const activateLocalIndex = useCallback((
+    baseQueue: TrackQueueItem[],
+    targetIndex: number,
+    options: { resetPlayed?: boolean; shouldPlay?: boolean } = {}
+  ) => {
+    if (targetIndex < 0 || targetIndex >= baseQueue.length) return;
+    const now = Date.now();
+    const shouldPlay = options.shouldPlay ?? true;
+    const updatedQueue = baseQueue.map((item, idx) => {
+      if (options.resetPlayed) {
+        return { ...item, isCurrent: idx === targetIndex, playedAt: undefined };
+      }
+      if (idx === targetIndex) {
+        return { ...item, isCurrent: true, playedAt: undefined };
+      }
+      if (item.isCurrent) {
+        return { ...item, isCurrent: false, playedAt: now };
+      }
+      return item;
+    });
+    const target = updatedQueue[targetIndex];
+    const trackUrl = target.trackUrl ?? null;
+    const instanceId = shouldPlay ? `local-${now}-${++localQueueCounterRef.current}` : null;
+    setSnapshot(prev => prev ? {
+      ...prev,
+      queue: updatedQueue,
+      queueVersion: (prev.queueVersion ?? 0) + 1,
+      trackUrl,
+      isPlaying: shouldPlay,
+      state: shouldPlay ? PlaybackState.PLAYING : PlaybackState.PAUSED,
+      startEpoch: shouldPlay ? now : null,
+      pauseOffset: 0,
+      playbackInstanceId: instanceId,
+    } : prev);
+    startLocalPlayback(trackUrl, target.title || getTrackTitle(trackUrl, updatedQueue), target.artist || '', 0, shouldPlay);
+  }, [getTrackTitle, setSnapshot, startLocalPlayback]);
+
+  const triggerLocalAutoplay = useCallback(async (playWhenAdded: boolean) => {
+    if (!localOnlyModeRef.current || localPrefetchingAutoplayRef.current) return;
+    const snap = snapshotRef.current;
+    if (!snap || (snap.autoplay ?? true) === false || snap.repeatMode !== 'off') return;
+    localPrefetchingAutoplayRef.current = true;
+    try {
+      let queryStr = '';
+      try {
+        const feed = await recommendationApi.feed();
+        const picks = feed.sections.flatMap(s => s.picks || []);
+        if (picks.length > 0) {
+          const picked = picks[Math.floor(Math.random() * Math.min(picks.length, 6))];
+          queryStr = picked.query || `${picked.name} song`;
+        }
+      } catch {
+        // Fallback to active track artist/title
+      }
+      if (!queryStr) {
+        const current = snap.queue.find(q => q.isCurrent) || snap.queue[snap.queue.length - 1];
+        if (current?.artist) queryStr = `${current.artist} songs`;
+        else if (current?.title) queryStr = `${current.title} mix`;
+        else queryStr = 'top trending music songs';
+      }
+      const results = await roomsApi.searchYoutube(roomId, queryStr);
+      if (!localOnlyModeRef.current) return;
+      const latestSnap = snapshotRef.current;
+      if (!latestSnap) return;
+      const existingIds = new Set<string>();
+      for (const item of latestSnap.queue) {
+        const id = ytId(item.trackUrl || '') || item.trackUrl || '';
+        if (id) existingIds.add(id);
+      }
+      for (const id of localRecentAutoplayRef.current) existingIds.add(id);
+
+      interface YoutubeSearchHit {
+        url?: string;
+        id?: string;
+        videoId?: string;
+        title?: string;
+        channelTitle?: string;
+        artist?: string;
+        thumbnail?: string;
+        durationSec?: number;
+        duration?: number;
+      }
+
+      const hitList: YoutubeSearchHit[] = Array.isArray(results) ? (results as YoutubeSearchHit[]) : [];
+      const candidates = hitList.filter((r) => {
+        const url = r.url || (r.id ? `youtube:${r.id}` : r.videoId ? `youtube:${r.videoId}` : '');
+        const vid = ytId(url) || r.videoId || r.id || '';
+        if (!vid || existingIds.has(vid)) return false;
+        const dur = typeof r.durationSec === 'number' ? r.durationSec : typeof r.duration === 'number' ? r.duration : 0;
+        if (dur > 0 && (dur < 60 || dur > 600)) return false;
+        return true;
+      }).slice(0, 2);
+
+      if (candidates.length === 0) return;
+      const now = Date.now();
+      const addedItems: TrackQueueItem[] = candidates.map((r, idx) => {
+        const vid = ytId(r.url || '') || r.videoId || r.id || '';
+        localRecentAutoplayRef.current = [...localRecentAutoplayRef.current.slice(-30), vid];
+        return {
+          id: `local-auto-${now}-${++localQueueCounterRef.current}`,
+          title: r.title || 'Autoplay Track',
+          artist: r.channelTitle || r.artist || undefined,
+          trackUrl: `youtube:${vid}`,
+          fileName: r.title || vid,
+          queueIndex: latestSnap.queue.length + idx,
+          isCurrent: false,
+          addedBy: displayName,
+          createdAt: now + idx,
+          thumbnail: r.thumbnail || undefined,
+        };
+      });
+
+      const mergedQueue = [...latestSnap.queue, ...addedItems];
+      const shouldStartNow = playWhenAdded && (!latestSnap.isPlaying || !latestSnap.trackUrl);
+      if (shouldStartNow) {
+        const targetIndex = latestSnap.queue.length;
+        activateLocalIndex(mergedQueue, targetIndex, { shouldPlay: true });
+      } else {
+        setSnapshot(prev => prev ? {
+          ...prev,
+          queue: mergedQueue,
+          queueVersion: (prev.queueVersion ?? 0) + 1,
+        } : prev);
+      }
+    } catch {
+      // Best-effort local autoplay
+    } finally {
+      localPrefetchingAutoplayRef.current = false;
+    }
+  }, [activateLocalIndex, displayName, roomId, setSnapshot]);
+
+  const advanceLocalQueue = useCallback((reason: 'ended' | 'next') => {
+    const snap = snapshotRef.current;
+    if (!snap) return;
+    const queue = snap.queue;
+    const curIdx = queue.findIndex(q => q.isCurrent);
+    if (reason === 'ended' && snap.repeatMode === 'track' && curIdx >= 0) {
+      activateLocalIndex(queue, curIdx, { shouldPlay: true });
+      return;
+    }
+    const afterCurrent = queue
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item, idx }) => !item.playedAt && !item.isCurrent && (curIdx < 0 || idx > curIdx));
+    const fallbackUnplayed = afterCurrent.length > 0
+      ? afterCurrent
+      : queue.map((item, idx) => ({ item, idx })).filter(({ item }) => !item.playedAt && !item.isCurrent);
+
+    if (fallbackUnplayed.length > 0) {
+      const picked = snap.shuffle
+        ? fallbackUnplayed[Math.floor(Math.random() * fallbackUnplayed.length)]
+        : fallbackUnplayed[0];
+      activateLocalIndex(queue, picked.idx, { shouldPlay: true });
+      if (fallbackUnplayed.length <= 2 && (snap.autoplay ?? true) && snap.repeatMode === 'off') {
+        void triggerLocalAutoplay(false);
+      }
+      return;
+    }
+
+    if (snap.repeatMode === 'all' && queue.length > 0) {
+      const resetIdx = snap.shuffle ? Math.floor(Math.random() * queue.length) : 0;
+      activateLocalIndex(queue, resetIdx, { resetPlayed: true, shouldPlay: true });
+      return;
+    }
+
+    if ((snap.autoplay ?? true) && snap.repeatMode === 'off') {
+      void triggerLocalAutoplay(true);
+      return;
+    }
+
+    const now = Date.now();
+    const updatedQueue = queue.map((item, idx) => idx === curIdx ? { ...item, isCurrent: false, playedAt: now } : item);
+    setSnapshot(prev => prev ? {
+      ...prev,
+      queue: updatedQueue,
+      isPlaying: false,
+      state: PlaybackState.PAUSED,
+      startEpoch: null,
+      pauseOffset: 0,
+    } : prev);
+    audioRef.current.pauseAt(0);
+  }, [activateLocalIndex, setSnapshot, triggerLocalAutoplay]);
+
   useEffect(() => {
     const handleAudioEnded = (event: Event) => {
       const detail = (event as CustomEvent<{ trackUrl?: string; playbackInstanceId?: string | null }>).detail;
+      if (localOnlyModeRef.current) {
+        if (!detail?.trackUrl) return;
+        advanceLocalQueue('ended');
+        return;
+      }
       if (!detail?.trackUrl || !sync.complete(detail.trackUrl, detail.playbackInstanceId)) return;
       lastCompletionRef.current = { trackUrl: detail.trackUrl, playbackInstanceId: detail.playbackInstanceId };
       if (socket.connected && joinedRef.current) {
@@ -914,22 +1129,30 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     };
     document.addEventListener('audioEnded', handleAudioEnded);
     return () => document.removeEventListener('audioEnded', handleAudioEnded);
-  }, [roomId, socket, sync]);
+  }, [roomId, socket, sync, advanceLocalQueue]);
 
   useEffect(() => {
     const checkInterval = setInterval(() => {
-      if (!socket.connected || !joinedRef.current) return;
+      if (localOnlyModeRef.current || !socket.connected || !joinedRef.current) return;
       const snap = snapshotRef.current;
       if (!snap || !snap.trackUrl) {
         if (reportedBlockedRef.current !== false) {
           reportedBlockedRef.current = false;
-          socket.emit('playback:blocked', { roomId, blocked: false });
+          socket.emit('playback:blocked', { roomId, blocked: false, muted: false });
+        }
+        return;
+      }
+
+      if (!playOnThisDeviceRef.current) {
+        if (reportedBlockedRef.current !== true) {
+          reportedBlockedRef.current = true;
+          socket.emit('playback:blocked', { roomId, blocked: true, muted: true });
         }
         return;
       }
 
       const nowServer = Date.now() + clockOffsetRef.current;
-      const isPastStart = snap.startEpoch == null || nowServer >= snap.startEpoch;
+      const isPastStart = snap.startEpoch == null || nowServer >= snap.startEpoch + (snap.pauseOffset ?? 0) * 1000;
       const shouldBePlaying = snap.isPlaying && isPastStart;
 
       // Local state is blocked if we should be playing but audio is not playing, or if we have a loading/playback error
@@ -940,7 +1163,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
 
       if (reportedBlockedRef.current !== isBlocked) {
         reportedBlockedRef.current = isBlocked;
-        socket.emit('playback:blocked', { roomId, blocked: isBlocked });
+        socket.emit('playback:blocked', { roomId, blocked: isBlocked, muted: false });
       }
     }, 2000);
 
@@ -949,7 +1172,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
 
   // Sync local ready state with server if they differ (e.g. on repeat track)
   useEffect(() => {
-    if (!isConnected || !currentSocketId) return;
+    if (localOnlyModeRef.current || !playOnThisDeviceRef.current || !isConnected || !currentSocketId) return;
     const me = participants.find(p => p.socketId === currentSocketId);
     if (!me) return;
 
@@ -981,27 +1204,103 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
   }, [socket, roomId, audio.trackUrl, audio.isReady, audio.downloadProgress, isConnected, joinStatus]);
 
   const emitCommand = useCallback((event: string, payload: Record<string, unknown> = {}) => {
-    if (!socket.connected || !joinedRef.current) return;
+    if (localOnlyModeRef.current || !socket.connected || !joinedRef.current) return;
     socket.emit(event, { roomId, ...payload });
   }, [roomId, socket]);
   const play = useCallback(() => {
+    if (localOnlyModeRef.current) {
+      const snap = snapshotRef.current;
+      if (!snap) return;
+      if (audioRef.current.error) audioRef.current.retryTrack();
+      if (!snap.trackUrl && snap.queue.length > 0) {
+        const nextIdx = snap.queue.findIndex(q => !q.playedAt);
+        activateLocalIndex(snap.queue, nextIdx >= 0 ? nextIdx : 0, { shouldPlay: true });
+        return;
+      }
+      if (!snap.trackUrl) return;
+      const offset = snap.pauseOffset ?? 0;
+      const curItem = snap.queue.find(q => q.isCurrent || isSameTrack(q.trackUrl, snap.trackUrl));
+      setSnapshot(prev => prev ? {
+        ...prev,
+        isPlaying: true,
+        state: PlaybackState.PLAYING,
+        startEpoch: Date.now() - offset * 1000,
+      } : prev);
+      startLocalPlayback(snap.trackUrl, curItem?.title || getTrackTitle(snap.trackUrl, snap.queue), curItem?.artist || '', offset, true);
+      return;
+    }
     if (!socket.connected || !joinedRef.current) return;
     if (audioRef.current.error) audioRef.current.retryTrack();
     const snap = snapshotRef.current;
     if (snap?.trackUrl?.startsWith('spotify-lazy:')) loadAndSetTrack(snap.trackUrl, getTrackTitle(snap.trackUrl, snap.queue));
     emitCommand('playback:play');
-  }, [socket, emitCommand, loadAndSetTrack, getTrackTitle]);
+  }, [socket, emitCommand, loadAndSetTrack, getTrackTitle, activateLocalIndex, setSnapshot, startLocalPlayback]);
   const pause = useCallback(() => {
+    if (localOnlyModeRef.current) {
+      const pos = Math.max(0, audioRef.current.isPlaying ? audioRef.current.getTruePosition() : (snapshotRef.current?.pauseOffset ?? 0));
+      audioRef.current.pauseAt(pos);
+      setSnapshot(prev => prev ? {
+        ...prev,
+        isPlaying: false,
+        state: PlaybackState.PAUSED,
+        startEpoch: null,
+        pauseOffset: pos,
+      } : prev);
+      return;
+    }
     if (!socket.connected || !joinedRef.current) {
       pauseOnRejoinRef.current = true;
       sync.pause(audioRef.current.getTruePosition());
       return;
     }
     emitCommand('playback:pause', { positionMs: Math.round(audioRef.current.getTruePosition() * 1000) });
-  }, [socket, emitCommand, sync]);
-  const seek = useCallback((position: number) => emitCommand('playback:seek', { position }), [emitCommand]);
-  const nextTrack = useCallback(() => emitCommand('playback:next'), [emitCommand]);
-  const prevTrack = useCallback(() => emitCommand('playback:prev'), [emitCommand]);
+  }, [socket, emitCommand, sync, setSnapshot]);
+  const seek = useCallback((position: number) => {
+    if (localOnlyModeRef.current) {
+      const posSec = Math.max(0, position / 1000);
+      const snap = snapshotRef.current;
+      const isNowPlaying = !!(snap?.isPlaying && playOnThisDeviceRef.current);
+      setSnapshot(prev => prev ? {
+        ...prev,
+        pauseOffset: posSec,
+        startEpoch: isNowPlaying ? Date.now() - posSec * 1000 : null,
+      } : prev);
+      if (isNowPlaying) {
+        audioRef.current.playNow(posSec);
+      } else {
+        audioRef.current.pauseAt(posSec);
+      }
+      return;
+    }
+    emitCommand('playback:seek', { position });
+  }, [emitCommand, setSnapshot]);
+  const nextTrack = useCallback(() => {
+    if (localOnlyModeRef.current) {
+      advanceLocalQueue('next');
+      return;
+    }
+    emitCommand('playback:next');
+  }, [emitCommand, advanceLocalQueue]);
+  const prevTrack = useCallback(() => {
+    if (localOnlyModeRef.current) {
+      const snap = snapshotRef.current;
+      if (!snap || snap.queue.length === 0) return;
+      const curPos = audioRef.current.getTruePosition();
+      if (curPos > 3) {
+        seek(0);
+        return;
+      }
+      const curIdx = snap.queue.findIndex(q => q.isCurrent);
+      let prevIdx = -1;
+      for (let i = (curIdx > 0 ? curIdx - 1 : snap.queue.length - 1); i >= 0; i--) {
+        if (i !== curIdx) { prevIdx = i; break; }
+      }
+      if (prevIdx >= 0) activateLocalIndex(snap.queue, prevIdx, { shouldPlay: true });
+      else seek(0);
+      return;
+    }
+    emitCommand('playback:prev');
+  }, [emitCommand, seek, activateLocalIndex]);
 
   useEffect(() => {
     audioRef.current.setRoomCommands({ play, pause, seek, next: nextTrack, previous: prevTrack });
@@ -1031,18 +1330,217 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     sync.idle();
     audioRef.current.clearTrack();
     if (socket.connected) socket.emit('room:leave', { roomId });
-    socket.disconnect();
+    // Account updates keep using the shared connection outside this room.
   }, [socket, roomId, sync]);
 
   // Socket only — the REST twins do the same mutation, and firing both produced
   // two broadcasts for one user action.
   const removeFromQueue = useCallback((itemId: string) => {
+    if (localOnlyModeRef.current) {
+      const snap = snapshotRef.current;
+      if (!snap) return;
+      const target = snap.queue.find(q => q.id === itemId);
+      const remaining = snap.queue.filter(q => q.id !== itemId);
+      if (target?.isCurrent) {
+        if (remaining.length > 0) {
+          const nextIdx = remaining.findIndex(q => !q.playedAt);
+          if (nextIdx >= 0) {
+            activateLocalIndex(remaining, nextIdx, { shouldPlay: snap.isPlaying });
+            return;
+          }
+        }
+        loadAndSetTrack(null, '');
+        setSnapshot(prev => prev ? { ...prev, queue: remaining, trackUrl: null, isPlaying: false, state: PlaybackState.IDLE, startEpoch: null, pauseOffset: 0 } : prev);
+      } else {
+        setSnapshot(prev => prev ? { ...prev, queue: remaining, queueVersion: (prev.queueVersion ?? 0) + 1 } : prev);
+      }
+      return;
+    }
     emitCommand('room:removeFromQueue', { itemId });
-  }, [emitCommand]);
+  }, [emitCommand, activateLocalIndex, loadAndSetTrack, setSnapshot]);
+
+  const jumpToTrack = useCallback((trackId: string) => {
+    if (localOnlyModeRef.current) {
+      const snap = snapshotRef.current;
+      if (!snap) return;
+      const idx = snap.queue.findIndex(q => q.id === trackId);
+      if (idx >= 0) activateLocalIndex(snap.queue, idx, { shouldPlay: true });
+      return;
+    }
+    emitCommand('playback:jumpTo', { trackId });
+  }, [emitCommand, activateLocalIndex]);
+
+  const toggleShuffle = useCallback(() => {
+    if (localOnlyModeRef.current) {
+      setSnapshot(prev => prev ? { ...prev, shuffle: !prev.shuffle } : prev);
+      return;
+    }
+    emitCommand('room:toggleShuffle', { shuffle: !snapshotRef.current?.shuffle });
+  }, [emitCommand, setSnapshot]);
+
+  const toggleRepeat = useCallback(() => {
+    const current = snapshotRef.current?.repeatMode ?? 'off';
+    const next = current === 'off' ? 'all' : current === 'all' ? 'track' : 'off';
+    if (localOnlyModeRef.current) {
+      setSnapshot(prev => prev ? { ...prev, repeatMode: next } : prev);
+      return;
+    }
+    emitCommand('room:toggleRepeat', { repeatMode: next });
+  }, [emitCommand, setSnapshot]);
+
+  const toggleAutoplay = useCallback(() => {
+    const next = !(snapshotRef.current?.autoplay ?? true);
+    if (localOnlyModeRef.current) {
+      setSnapshot(prev => prev ? { ...prev, autoplay: next } : prev);
+      return;
+    }
+    emitCommand('room:toggleAutoplay', { autoplay: next });
+  }, [emitCommand, setSnapshot]);
+
+  const reorderLocalQueue = useCallback((itemId: string, newIndex: number) => {
+    setSnapshot(prev => {
+      if (!prev) return prev;
+      const oldIdx = prev.queue.findIndex(q => q.id === itemId);
+      if (oldIdx < 0 || newIndex < 0 || newIndex >= prev.queue.length) return prev;
+      const nextQueue = [...prev.queue];
+      const [moved] = nextQueue.splice(oldIdx, 1);
+      nextQueue.splice(newIndex, 0, moved);
+      return { ...prev, queue: nextQueue, queueVersion: (prev.queueVersion ?? 0) + 1 };
+    });
+  }, [setSnapshot]);
+
+  const clearLocalQueue = useCallback(() => {
+    setSnapshot(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        queue: prev.queue.filter(q => q.isCurrent || q.playedAt),
+        queueVersion: (prev.queueVersion ?? 0) + 1,
+      };
+    });
+  }, [setSnapshot]);
+
+  const enqueueLocalTrack = useCallback((
+    track: { trackUrl: string; title: string; artist?: string; thumbnail?: string; metadataSource?: 'library' },
+    shouldPlayNow: boolean
+  ) => {
+    const snap = snapshotRef.current;
+    const baseQueue = snap?.queue ?? [];
+    const now = Date.now();
+    const newItem: TrackQueueItem = {
+      id: `local-${now}-${++localQueueCounterRef.current}`,
+      title: track.title,
+      artist: track.artist,
+      trackUrl: track.trackUrl,
+      fileName: track.title,
+      queueIndex: baseQueue.length,
+      isCurrent: false,
+      addedBy: displayName,
+      createdAt: now,
+      thumbnail: track.thumbnail,
+      metadataSource: track.metadataSource,
+    };
+    const nextQueue = [...baseQueue, newItem];
+    if (shouldPlayNow || !snap?.trackUrl) {
+      activateLocalIndex(nextQueue, nextQueue.length - 1, { shouldPlay: true });
+    } else {
+      setSnapshot(prev => prev ? { ...prev, queue: nextQueue, queueVersion: (prev.queueVersion ?? 0) + 1 } : prev);
+    }
+  }, [activateLocalIndex, displayName, setSnapshot]);
+
+  const setPlayOnThisDevice = useCallback((enabled: boolean) => {
+    playOnThisDeviceRef.current = enabled;
+    setPlayOnThisDeviceState(enabled);
+    if (localOnlyModeRef.current) {
+      const snap = snapshotRef.current;
+      if (!enabled) {
+        const pos = audioRef.current.isPlaying ? audioRef.current.getTruePosition() : (snap?.pauseOffset ?? 0);
+        audioRef.current.pauseAt(pos);
+      } else if (snap?.isPlaying && snap.trackUrl) {
+        const elapsed = snap.startEpoch ? Math.max(0, (Date.now() - snap.startEpoch) / 1000) : (snap.pauseOffset ?? 0);
+        audioRef.current.playNow(elapsed);
+      }
+      return;
+    }
+    sync.setLocalOutputEnabled(enabled);
+    reportedBlockedRef.current = !enabled;
+    if (socket.connected && joinedRef.current) {
+      socket.emit('playback:blocked', { roomId, blocked: !enabled, muted: !enabled });
+      if (enabled) {
+        const snap = snapshotRef.current;
+        const me = snap?.participants.find(p => p.socketId === socket.id);
+        if (snap?.trackUrl && !me?.isReady && audioRef.current.isReadyForTrack(snap.trackUrl)) {
+          setReady(true);
+        }
+      }
+    }
+  }, [roomId, setReady, socket, sync]);
+
+  const setLocalOnlyMode = useCallback((enabled: boolean) => {
+    if (localOnlyModeRef.current === enabled) return;
+    if (enabled) {
+      const snap = snapshotRef.current;
+      const curPos = snap?.isPlaying && audioRef.current.isPlaying
+        ? Math.max(0, audioRef.current.getTruePosition())
+        : (snap?.pauseOffset ?? 0);
+      const wasPlaying = !!(snap?.isPlaying && playOnThisDeviceRef.current);
+      localOnlyModeRef.current = true;
+      setLocalOnlyModeState(true);
+      joinedRef.current = false;
+      connectionGenerationRef.current++;
+      if (socket.connected) {
+        socket.emit('room:leave', { roomId });
+        socket.disconnect();
+      }
+      setIsConnected(false);
+      setIsReconnecting(false);
+      setParticipants([]);
+      const localSnap: RoomSnapshot = snap ? {
+        ...snap,
+        isPlaying: wasPlaying,
+        state: wasPlaying ? PlaybackState.PLAYING : (snap.trackUrl ? PlaybackState.PAUSED : PlaybackState.IDLE),
+        startEpoch: wasPlaying ? Date.now() - curPos * 1000 : null,
+        pauseOffset: curPos,
+        autoplay: snap.autoplay ?? true,
+        participants: [],
+      } : {
+        roomId,
+        trackUrl: null,
+        position: 0,
+        state: PlaybackState.IDLE,
+        startEpoch: null,
+        pauseOffset: 0,
+        isPlaying: false,
+        hostId: userId ?? null,
+        timestamp: Date.now(),
+        participants: [],
+        queue: [],
+        spatial: [],
+        shuffle: false,
+        repeatMode: 'off',
+        autoplay: true,
+      };
+      setSnapshot(localSnap);
+    } else {
+      localOnlyModeRef.current = false;
+      setLocalOnlyModeState(false);
+      receivedSnapshotRef.current = false;
+      hasClockSync.current = false;
+      setJoinStatus('connecting');
+      setIsReconnecting(false);
+      sync.setLocalOutputEnabled(playOnThisDeviceRef.current);
+      if (!socket.connected) socket.connect();
+    }
+  }, [roomId, setSnapshot, socket, sync, userId]);
 
   const resetRoom = useCallback(() => {
+    if (localOnlyModeRef.current) {
+      loadAndSetTrack(null, '');
+      setSnapshot(prev => prev ? { ...prev, trackUrl: null, queue: [], isPlaying: false, state: PlaybackState.IDLE, startEpoch: null, pauseOffset: 0 } : prev);
+      return;
+    }
     emitCommand('room:reset');
-  }, [emitCommand]);
+  }, [emitCommand, loadAndSetTrack, setSnapshot]);
 
   const dismissError = useCallback(() => setLastError(null), []);
 
@@ -1054,5 +1552,5 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     return () => clearTimeout(t);
   }, [lastError]);
 
-  return { snapshot, participants, isConnected, joinStatus, lastError, dismissError, notFoundReason, isReconnecting, pendingRequests, currentSocketId, clockOffset, allReady, play, pause, seek, nextTrack, prevTrack, setReady, setParticipantVolume, leave, togglePrivate, approveJoin, denyJoin, notifyHost, resetRoom, removeFromQueue, syncInFlightRef, hasClockSync, incomingTrack, deviceSyncProgress, networkQuality, prefetch };
+  return { snapshot, participants, isConnected, joinStatus, lastError, dismissError, notFoundReason, isReconnecting, pendingRequests, currentSocketId, clockOffset, allReady, play, pause, seek, nextTrack, prevTrack, setReady, setParticipantVolume, leave, togglePrivate, approveJoin, denyJoin, notifyHost, resetRoom, removeFromQueue, jumpToTrack, toggleShuffle, toggleRepeat, toggleAutoplay, playOnThisDevice, setPlayOnThisDevice, localOnlyMode, setLocalOnlyMode, enqueueLocalTrack, reorderLocalQueue, clearLocalQueue, syncInFlightRef, hasClockSync, incomingTrack, deviceSyncProgress, networkQuality, prefetch };
 }

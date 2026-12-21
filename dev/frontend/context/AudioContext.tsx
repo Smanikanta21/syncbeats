@@ -17,7 +17,7 @@ export function AudioProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     // Convert ms to seconds for WebAudio API
     player.setManualLatency(settings.audioLatencyOffsetMs / 1000);
-  }, [settings.audioLatencyOffsetMs, player]);
+  }, [settings.audioLatencyOffsetMs, player.setManualLatency]);
 
   return <AudioContext.Provider value={player}>{children}</AudioContext.Provider>;
 }

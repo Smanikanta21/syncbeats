@@ -1,19 +1,21 @@
 "use client";
 
 import { useState } from "react";
-import { Copy, QrCode, RefreshCw, ScanLine } from "lucide-react";
+import { Copy, QrCode, RefreshCw, ScanLine, Radio } from "lucide-react";
 import { useConnection } from "../../context/ConnectionContext";
 
 interface RoomConnectionPanelProps {
   roomId: string;
   isPrivate: boolean;
   isHost: boolean;
+  localOnlyMode?: boolean;
+  onToggleLocalOnlyMode?: (enabled: boolean) => void;
   onShowQR: () => void;
   onScanQR: () => void;
   onTogglePrivate: () => void;
 }
 
-export function RoomConnectionPanel({ roomId, isPrivate, isHost, onShowQR, onScanQR, onTogglePrivate }: RoomConnectionPanelProps) {
+export function RoomConnectionPanel({ roomId, isPrivate, isHost, localOnlyMode = false, onToggleLocalOnlyMode, onShowQR, onScanQR, onTogglePrivate }: RoomConnectionPanelProps) {
   const { isOnline, isServerReachable, isSocketConnected, checkConnection } = useConnection();
   const [copyStatus, setCopyStatus] = useState("");
   const [checking, setChecking] = useState(false);
@@ -42,6 +44,25 @@ export function RoomConnectionPanel({ roomId, isPrivate, isHost, onShowQR, onSca
         className="rounded-xl border border-foreground/10 px-4 py-3 text-sm font-medium hover:bg-foreground/5 cursor-pointer">
         {isPrivate ? "Make room public" : "Make room private"}
       </button> : <p className="text-sm text-foreground/65">{isPrivate ? "Private room" : "Public room"}</p>}
+    </div>
+    <div>
+      <h3 className="text-sm font-semibold mb-2">Room sync</h3>
+      <p className="text-xs text-foreground/60 mb-3">
+        {localOnlyMode
+          ? "Room sync is turned off. Music plays independently on this device."
+          : "Turn off room sync to leave the shared session and keep listening locally."}
+      </p>
+      {onToggleLocalOnlyMode && (
+        <button
+          type="button"
+          onClick={() => onToggleLocalOnlyMode(!localOnlyMode)}
+          aria-pressed={!localOnlyMode}
+          className="flex items-center gap-2 rounded-xl border border-foreground/10 px-4 py-3 text-sm font-medium hover:bg-foreground/5 cursor-pointer"
+        >
+          <Radio size={16} />
+          {localOnlyMode ? "Rejoin room sync" : "Turn room off & play locally"}
+        </button>
+      )}
     </div>
     <div>
       <h3 className="text-sm font-semibold mb-3">Connection status</h3>

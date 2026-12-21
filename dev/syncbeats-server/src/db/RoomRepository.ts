@@ -42,6 +42,12 @@ export class RoomRepository {
     });
   }
 
+  async findStatus(roomId: string) {
+    return withDbRetry(() => prisma.room.findUnique({
+      where: { id: roomId }, select: { endedAt: true },
+    }));
+  }
+
   async findActiveByHost(hostId: string): Promise<RoomRow | null> {
     return withDbRetry(async () => {
       const room = await prisma.room.findFirst({
@@ -49,16 +55,6 @@ export class RoomRepository {
         orderBy: { createdAt: 'desc' },
       });
       return room ? this.mapRoom(room) : null;
-    });
-  }
-
-  async listActive(): Promise<RoomRow[]> {
-    return withDbRetry(async () => {
-      const rooms = await prisma.room.findMany({
-        where: { endedAt: null },
-        orderBy: { createdAt: 'desc' }
-      });
-      return rooms.map(r => this.mapRoom(r, false));
     });
   }
 
@@ -141,22 +137,6 @@ export class RoomRepository {
     });
   }
 
-  async listOlderThan(cutoff: Date): Promise<RoomRow[]> {
-    const rooms = await prisma.room.findMany({
-      where: {
-        endedAt: null,
-        // Use lastAccessedAt so that rooms reset their expiry timer on each visit
-        lastAccessedAt: { lt: cutoff },
-      },
-      orderBy: { lastAccessedAt: 'asc' },
-    });
-    return rooms.map(r => this.mapRoom(r));
-  }
-
-  async removeRoom(roomId: string): Promise<void> {
-    await prisma.room.delete({ where: { id: roomId } });
-  }
-
   async recordParticipantJoin(roomId: string, userId: string, socketId: string, displayName: string): Promise<void> {
     const cleanDisplayName = sanitizeString(displayName);
     return withDbRetry(async () => {
@@ -168,7 +148,7 @@ export class RoomRepository {
           hostId: userId,
           lastAccessedAt: new Date(),
         },
-        update: { lastAccessedAt: new Date() } // Reset expiry timer on each visit
+        update: { lastAccessedAt: new Date() }
       });
 
       await prisma.roomParticipant.upsert({

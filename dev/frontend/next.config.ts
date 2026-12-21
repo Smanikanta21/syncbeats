@@ -1,10 +1,17 @@
 import { withSentryConfig } from '@sentry/nextjs/config';
 import type { NextConfig } from "next";
-import withPWAInit from "@ducanh2912/next-pwa";
+import withPWAInit, { runtimeCaching as defaultRuntimeCaching } from "@ducanh2912/next-pwa";
+import { bypassAudioCache } from './lib/mediaCachePolicy';
 
 const withPWA = withPWAInit({
   dest: "public",
   disable: process.env.NODE_ENV === "development",
+  workboxOptions: {
+    runtimeCaching: [
+      { urlPattern: bypassAudioCache, handler: 'NetworkOnly' },
+      ...defaultRuntimeCaching,
+    ],
+  },
 });
 
 const nextConfig: NextConfig = {
@@ -44,13 +51,14 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default withSentryConfig(withPWA(nextConfig), {
+const config = withPWA(nextConfig);
+export default process.env.NEXT_PUBLIC_SENTRY_DSN ? withSentryConfig(config, {
   // For all available options, see:
   // https://www.npmjs.com/package/@sentry/webpack-plugin#options
 
-  org: "abhinay-vc",
+  org: process.env.SENTRY_ORG,
 
-  project: "javascript-nextjs",
+  project: process.env.SENTRY_PROJECT,
 
   // Only print logs for uploading source maps in CI
   silent: !process.env.CI,
@@ -80,4 +88,4 @@ export default withSentryConfig(withPWA(nextConfig), {
       removeDebugLogging: true,
     },
   },
-});
+}) : config;

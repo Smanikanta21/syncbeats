@@ -14,7 +14,7 @@ import { DevicesPane } from "./DevicesPane";
 import { RoomConnectionPanel } from "./RoomConnectionPanel";
 import { RoomSideRail } from "./RoomSideRail";
 import { AudioEQ } from "./AudioEQ";
-import { AmbientModeControl } from "./AmbientModeControl";
+import { AmbientModeControl } from './AmbientModeControl';
 import { RoomQueue } from "./RoomQueue";
 import { RoomChat } from "./RoomChat";
 import { RoomReactions } from "./RoomReactions";
@@ -28,7 +28,7 @@ import { MobileDrawerMenu } from "./MobileDrawerMenu";
 import type { RoomSnapshot, Participant } from "../../lib/types";
 import { roomsApi } from "../../lib/api";
 import { getSocket } from "../../lib/socket";
-import { QRCode } from 'react-qrcode-logo';
+import { RoomInviteSleeve } from './RoomInviteSleeve';
 import { QRScannerModal } from './QRScannerModal';
 
 interface RoomDashboardProps {
@@ -72,6 +72,19 @@ interface RoomDashboardProps {
   onLeave?: () => void;
   onSetParticipantVolume?: (socketId: string, vol: number) => void;
   onAddSong?: () => void;
+  playOnThisDevice?: boolean;
+  onSetPlayOnThisDevice?: (enabled: boolean) => void;
+  localOnlyMode?: boolean;
+  onSetLocalOnlyMode?: (enabled: boolean) => void;
+  onJumpToTrack?: (trackId: string) => void;
+  onToggleShuffle?: () => void;
+  onToggleRepeat?: () => void;
+  onToggleAutoplay?: () => void;
+  onRemoveTrack?: (itemId: string) => void;
+  onEnqueueLocalTrack?: (track: { trackUrl: string; title: string; artist?: string; thumbnail?: string; metadataSource?: 'library' }, playNow: boolean) => void;
+  onReorderLocalQueue?: (itemId: string, newIndex: number) => void;
+  onClearLocalQueue?: () => void;
+  onResetRoom?: () => void;
 
   // Pluggable Spatial Audio (componentized)
   spatialSlot?: React.ReactNode;
@@ -87,7 +100,7 @@ function GlassCard({ children, className = "", style }: { children: React.ReactN
       // Translucent, not opaque: the fluid field behind is the room's colour.
       // Depth comes from the shared glass tokens so light and dark themes both
       // get the right shadow instead of one hard-coded rgba(0,0,0,.15).
-      className={`rounded-3xl border border-foreground/10 backdrop-blur-2xl bg-foreground/5 ${className}`}
+      className={`rounded-3xl border border-foreground/10 backdrop-blur-md md:backdrop-blur-xl bg-foreground/5 ${className}`}
       style={{
         boxShadow: "inset 0 1px 1px rgba(255,255,255,0.12), var(--glass-shadow)",
         ...style,
@@ -183,9 +196,13 @@ export function RoomDashboard({
   audio,
   onPlay, onPause, onNext, onPrev, onSeek, onTogglePrivate,
   onSetParticipantVolume, onAddSong,
+  playOnThisDevice = true, onSetPlayOnThisDevice,
+  localOnlyMode = false, onSetLocalOnlyMode,
+  onJumpToTrack, onToggleShuffle, onToggleRepeat, onToggleAutoplay,
+  onRemoveTrack, onEnqueueLocalTrack, onReorderLocalQueue, onClearLocalQueue, onResetRoom,
 }: RoomDashboardProps) {
   const router = useRouter();
-  const { logout } = useAuth();
+  const { logout, user: accountUser } = useAuth();
   const { settings } = useSettings();
   const isSidebarRight = settings.sidebarPosition === "right";
   const [showVisualsPanel, setShowVisualsPanel] = useState(false);
@@ -197,6 +214,22 @@ export function RoomDashboard({
   const [jumpingTrackId, setJumpingTrackId] = useState<string | null>(null);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const [showQR, setShowQR] = useState(false);
+  const inviteTrigger = useRef<HTMLElement | null>(null);
+  function openRoomInvite() {
+    inviteTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setShowQR(true);
+  }
+  function closeRoomInvite() {
+    setShowQR(false);
+    const opener = inviteTrigger.current;
+    requestAnimationFrame(() => {
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      if (opener && opener !== document.body && document.activeElement === opener) return;
+      // The desktop rail can collapse and the mobile drawer unmounts its QR button.
+      const navigation = document.querySelectorAll<HTMLButtonElement>('button[aria-controls="room-side-panel"][aria-label="Connection"], button[aria-label="Open room menu"]');
+      Array.from(navigation).find(button => button.getClientRects().length > 0)?.focus({ preventScroll: true });
+    });
+  }
   const [showScanner, setShowScanner] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -344,12 +377,15 @@ export function RoomDashboard({
   }, [queue, jumpingTrackId]);
 
   const handleTrackSelect = useCallback((item: typeof queue[0]) => {
-    if (!isHost) return;
     setJumpingTrackId(item.id);
-    getSocket().emit("playback:jumpTo", { roomId, trackId: item.id });
+    if (onJumpToTrack) {
+      onJumpToTrack(item.id);
+    } else {
+      getSocket().emit("playback:jumpTo", { roomId, trackId: item.id });
+    }
     // Safety timeout — clear loading state if server never responds
     setTimeout(() => setJumpingTrackId(null), 8000);
-  }, [isHost, roomId]);
+  }, [onJumpToTrack, roomId]);
 
   const handleTogglePrivate = useCallback(() => {
     if (onTogglePrivate) {
@@ -360,14 +396,27 @@ export function RoomDashboard({
   }, [roomId, isPrivate, onTogglePrivate]);
 
   const toggleShuffle = useCallback(() => {
-    getSocket().emit("room:toggleShuffle", { roomId, shuffle: !snapshot?.shuffle });
-  }, [roomId, snapshot?.shuffle]);
+    if (onToggleShuffle) onToggleShuffle();
+    else getSocket().emit("room:toggleShuffle", { roomId, shuffle: !snapshot?.shuffle });
+  }, [onToggleShuffle, roomId, snapshot?.shuffle]);
 
   const toggleRepeat = useCallback(() => {
+    if (onToggleRepeat) {
+      onToggleRepeat();
+      return;
+    }
     const current = snapshot?.repeatMode ?? "off";
     const next = current === "off" ? "all" : current === "all" ? "track" : "off";
     getSocket().emit("room:toggleRepeat", { roomId, repeatMode: next });
-  }, [roomId, snapshot?.repeatMode]);
+  }, [onToggleRepeat, roomId, snapshot?.repeatMode]);
+
+  const toggleAutoplay = useCallback(() => {
+    if (onToggleAutoplay) {
+      onToggleAutoplay();
+      return;
+    }
+    getSocket().emit("room:toggleAutoplay", { roomId, autoplay: !(snapshot?.autoplay ?? true) });
+  }, [onToggleAutoplay, roomId, snapshot?.autoplay]);
 
   return (
     <div
@@ -392,11 +441,11 @@ export function RoomDashboard({
           ) : null}
 
           {/* Equalizer, Ambient Visualizer & Synced Lyrics Stage */}
-          <div className="shrink-0 rounded-2xl border border-foreground/10 bg-background/60 px-3 py-2 backdrop-blur-xl">
+          <div className="shrink-0 rounded-2xl border border-foreground/10 bg-background/60 px-3 py-2 backdrop-blur-md md:backdrop-blur-xl">
             <AmbientModeControl compact />
           </div>
           <GlassCard className="flex-1 min-h-0 p-4 flex flex-col" isPlaying={isPlaying}>
-            <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={audio.trackTitle} trackArtist={audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} />
+            <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={currentQueueItem?.title || audio.trackTitle} trackArtist={currentQueueItem?.artist || audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} isPlaying={audio.isPlaying} getPosition={audio.getTruePosition} />
           </GlassCard>
 
           {/* Desktop Playback Controls */}
@@ -465,9 +514,10 @@ export function RoomDashboard({
 
           <div className="flex-1 min-h-0 flex flex-col">
               {desktopRightTab === "connection" ? (
-              <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} onTogglePrivate={handleTogglePrivate} onShowQR={() => setShowQR(true)} onScanQR={() => setShowScanner(true)} />
+              <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} localOnlyMode={localOnlyMode} onToggleLocalOnlyMode={onSetLocalOnlyMode} onTogglePrivate={handleTogglePrivate} onShowQR={openRoomInvite} onScanQR={() => setShowScanner(true)} />
             ) : desktopRightTab === "devices" ? (
               <DevicesPane
+                key={accountUser?.id ?? 'anonymous'}
                 participants={participants}
                 mySocketId={mySocketId}
                 hostId={hostId}
@@ -476,6 +526,10 @@ export function RoomDashboard({
                 isPlaying={isPlaying}
                 deviceSyncProgress={deviceSyncProgress}
                 onVolumeChange={onSetParticipantVolume}
+                playOnThisDevice={playOnThisDevice}
+                onTogglePlayOnThisDevice={onSetPlayOnThisDevice}
+                localOnlyMode={localOnlyMode}
+                onToggleLocalOnlyMode={onSetLocalOnlyMode}
               />
             ) : desktopRightTab === "queue" ? (
               <RoomQueue
@@ -485,11 +539,18 @@ export function RoomDashboard({
                 isPlaying={audio.isPlaying}
                 onTrackSelect={handleTrackSelect}
                 onAddSong={onAddSong}
-                onRemoveTrack={id => roomsApi.removeFromQueue(roomId, id).catch(console.error)}
+                onRemoveTrack={id => onRemoveTrack ? onRemoveTrack(id) : roomsApi.removeFromQueue(roomId, id).catch(console.error)}
                 shuffle={snapshot?.shuffle ?? false}
                 repeatMode={snapshot?.repeatMode ?? "off"}
+                autoplay={snapshot?.autoplay ?? true}
                 onToggleShuffle={toggleShuffle}
                 onToggleRepeat={toggleRepeat}
+                onToggleAutoplay={toggleAutoplay}
+                localOnlyMode={localOnlyMode}
+                onEnqueueLocalTrack={onEnqueueLocalTrack}
+                onReorderLocalQueue={onReorderLocalQueue}
+                onClearLocalQueue={onClearLocalQueue}
+                onResetRoom={onResetRoom}
                 jumpingTrackId={jumpingTrackId}
               />
             ) : (
@@ -512,7 +573,7 @@ export function RoomDashboard({
       {/* ── Mobile Layout ─────────────────────────────────────────────────── */}
       <div className="flex md:hidden flex-col flex-1 min-h-0 pt-16 pb-2 px-2">
         {/* Mobile Header — Single Sleek Unified Bar */}
-        <div className="flex items-center justify-between gap-2 rounded-2xl border border-foreground/10 bg-background/60 px-2.5 py-2 mb-2 shrink-0 z-30 backdrop-blur-2xl">
+        <div className="flex items-center justify-between gap-2 rounded-2xl border border-foreground/10 bg-background/60 px-2.5 py-2 mb-2 shrink-0 z-30 backdrop-blur-md md:backdrop-blur-xl">
           {/* Left: Hamburger & Room Code */}
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -583,7 +644,7 @@ export function RoomDashboard({
 
           </div>
         </div>
-        <div className="mb-2 shrink-0 rounded-2xl border border-foreground/10 bg-background/60 px-3 py-2 backdrop-blur-xl">
+        <div className="mb-2 shrink-0 rounded-2xl border border-foreground/10 bg-background/60 px-3 py-2 backdrop-blur-md md:backdrop-blur-xl">
           <AmbientModeControl compact />
         </div>
         <AnimatePresence mode="wait">
@@ -680,7 +741,7 @@ export function RoomDashboard({
               </GlassCard>
               {/* Lyrics/EQ owns its scroll area and keeps the toolbar in view. */}
               <GlassCard className="w-full flex-1 min-h-0 p-3 sm:p-4 flex flex-col" isPlaying={isPlaying}>
-                <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={audio.trackTitle} trackArtist={audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} />
+                <AudioEQ eqGains={audio.eqGains} setEqBand={audio.setEqBand} setAllEqBands={audio.setAllEqBands} onOpenVisuals={() => setShowVisualsPanel(true)} trackTitle={currentQueueItem?.title || audio.trackTitle} trackArtist={currentQueueItem?.artist || audio.trackArtist} currentTime={audio.currentTime} duration={audio.duration} isPlaying={audio.isPlaying} getPosition={audio.getTruePosition} />
               </GlassCard>
             </motion.div>
           )}
@@ -689,6 +750,7 @@ export function RoomDashboard({
               className="flex-1 min-h-0 px-2 flex flex-col">
               <GlassCard className="h-full p-3 flex flex-col min-h-0" isPlaying={isPlaying}>
                 <DevicesPane
+                  key={accountUser?.id ?? 'anonymous'}
                   participants={participants}
                   mySocketId={mySocketId}
                   hostId={hostId}
@@ -697,6 +759,10 @@ export function RoomDashboard({
                   isPlaying={isPlaying}
                   deviceSyncProgress={deviceSyncProgress}
                   onVolumeChange={onSetParticipantVolume}
+                  playOnThisDevice={playOnThisDevice}
+                  onTogglePlayOnThisDevice={onSetPlayOnThisDevice}
+                  localOnlyMode={localOnlyMode}
+                  onToggleLocalOnlyMode={onSetLocalOnlyMode}
                 />
               </GlassCard>
             </motion.div>
@@ -712,17 +778,24 @@ export function RoomDashboard({
                   isPlaying={audio.isPlaying}
                   onTrackSelect={handleTrackSelect}
                   onAddSong={onAddSong}
-                  onRemoveTrack={id => roomsApi.removeFromQueue(roomId, id).catch(console.error)}
+                  onRemoveTrack={id => onRemoveTrack ? onRemoveTrack(id) : roomsApi.removeFromQueue(roomId, id).catch(console.error)}
                   shuffle={snapshot?.shuffle ?? false}
                   repeatMode={snapshot?.repeatMode ?? "off"}
+                  autoplay={snapshot?.autoplay ?? true}
                   onToggleShuffle={toggleShuffle}
                   onToggleRepeat={toggleRepeat}
+                  onToggleAutoplay={toggleAutoplay}
+                  localOnlyMode={localOnlyMode}
+                  onEnqueueLocalTrack={onEnqueueLocalTrack}
+                  onReorderLocalQueue={onReorderLocalQueue}
+                  onClearLocalQueue={onClearLocalQueue}
+                  onResetRoom={onResetRoom}
                   jumpingTrackId={jumpingTrackId}
                 />
               </GlassCard>
             </motion.div>
           )}
-          {mobileTab === "connection" && <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} onTogglePrivate={handleTogglePrivate} onShowQR={() => setShowQR(true)} onScanQR={() => setShowScanner(true)} />}
+          {mobileTab === "connection" && <RoomConnectionPanel roomId={roomId} isPrivate={isPrivate} isHost={isHost} localOnlyMode={localOnlyMode} onToggleLocalOnlyMode={onSetLocalOnlyMode} onTogglePrivate={handleTogglePrivate} onShowQR={openRoomInvite} onScanQR={() => setShowScanner(true)} />}
 
           {mobileTab === "chat" && (
             <motion.div key="chat" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
@@ -744,7 +817,7 @@ export function RoomDashboard({
           onClose={() => setIsMobileNavOpen(false)}
           activeTab={mobileTab}
           onChangeTab={setMobileTab}
-          onShowQR={() => setShowQR(true)}
+          onShowQR={openRoomInvite}
           onScanQR={() => setShowScanner(true)}
           onCopyLink={async () => {
             if (copiedLink) return;
@@ -763,42 +836,7 @@ export function RoomDashboard({
         />
       </div>
 
-      {showQR && (
-        <div
-          className="fixed inset-0 z-9999 flex items-center justify-center bg-black/50 backdrop-blur-sm cursor-pointer"
-          onClick={() => setShowQR(false)}
-        >
-          <div className="glass-panel border border-foreground/10 p-8 rounded-4xl shadow-[0_0_50px_rgba(0,0,0,0.5)] text-center relative overflow-hidden" onClick={e => e.stopPropagation()}>
-            <div className="absolute inset-0 bg-linear-to-br from-foreground/5 to-transparent pointer-events-none" />
-
-            <h3 className="micro-label mb-6 relative z-10">Room QR code</h3>
-
-            <div className="flex justify-center items-center mb-6 relative z-10 p-4 rounded-2xl bg-foreground/5 shadow-inner">
-              <QRCode
-                value={`${typeof window !== 'undefined' ? window.location.origin : 'https://syncbeats.in'}/room/${roomId}`}
-                size={220}
-                bgColor="#ffffff"
-                fgColor="#000000"
-                qrStyle="dots"
-                eyeRadius={12}
-                logoImage="/favicon.svg"
-                logoWidth={50}
-                logoHeight={50}
-                logoPadding={5}
-                logoPaddingStyle="circle"
-              />
-            </div>
-
-            <p className="tabular text-sm text-foreground font-bold tracking-[0.3em] mb-6 relative z-10">{roomId}</p>
-            <button
-              className="px-6 py-2 bg-foreground/10 hover:bg-foreground/20 rounded-full text-xs font-bold transition-colors"
-              onClick={() => setShowQR(false)}
-            >
-              Close
-            </button>
-          </div>
-        </div>
-      )}
+      {showQR && <RoomInviteSleeve key={roomId} roomId={roomId} onClose={closeRoomInvite} />}
 
       {showScanner && (
         <QRScannerModal onClose={() => setShowScanner(false)} />

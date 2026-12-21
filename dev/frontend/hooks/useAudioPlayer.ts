@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState, useCallback } from "react";
 import { getRestUrl } from '../lib/api';
+import { renderSchedule, scheduleArrival } from '../lib/playbackTiming';
 import { outputPlaybackPosition } from '../lib/audioOutputClock';
 import { getWebTorrentClient } from '../lib/webtorrent';
+import { MemoryChunkStore } from '../lib/memoryChunkStore';
 import { getTrackThumbnailUrl } from '../lib/colorExtractor';
 import { ytId } from '../lib/youtube';
 import { isSameTrack } from '../lib/trackIdentity';
@@ -333,7 +335,6 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
       pauseOffsetRef.current, playbackRateRef.current, performance.now());
   }, []);
 
-
   const setEqBand = useCallback((index: number, gain: number) => {
     if (eqNodesRef.current[index]) {
       // Clamp between -12 and +12 dB
@@ -414,15 +415,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
         const idBefore = pending.id;
         pendingScheduleRef.current = null;
         if (idBefore !== scheduleIdRef.current) return; // pauseAt was called, abort
-        const serverNow = Date.now() + pending.clockOffset;
-        const elapsed = Math.max(0, (serverNow - pending.payload.startEpoch) / 1000);
-
-        const adjustedPayload = {
-          ...pending.payload,
-          atEpoch: Date.now() + pending.clockOffset + 100,
-          fromPosition: elapsed,
-        };
-        scheduleStartRef.current?.(adjustedPayload, pending.clockOffset);
+        scheduleStartRef.current?.(pending.payload, pending.clockOffset);
       }
     }, 50);
   }, []);
@@ -603,23 +596,30 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
         let arrayBuffer: ArrayBuffer = new ArrayBuffer(0);
 
         const adopted = trackDownloads.adopt(url, controller.signal, reportProgress);
-        const { getTrack } = await import('../lib/idb');
+        const { getTrack } = await import('../lib/memoryAudio');
         const cached = adopted ? (await adopted).blob : await getTrack(url);
         if (!isCurrent()) return null;
         if (cached) {
           reportProgress(100);
           arrayBuffer = await cached.arrayBuffer();
+        } else if (ytId(url)) {
+          // Online songs never use WebTorrent or the Socket.IO file relay.
+          const result = await downloadTrack(url, roomId, {
+            signal: controller.signal, priority: 'playback', onProgress: reportProgress,
+          });
+          if (!isCurrent()) return null;
+          arrayBuffer = await result.blob.arrayBuffer();
         } else if (url.startsWith('magnet:')) {
           console.log('[WebTorrent] Downloading magnet URI...');
           const client = await getWebTorrentClient();
           if (!client) throw new Error("WebTorrent failed to load");
 
-          const { getTrack, saveTrack } = await import('../lib/idb');
+          const { getTrack, saveTrack } = await import('../lib/memoryAudio');
           const cachedBlob = await getTrack(url);
 
           if (cachedBlob) {
             console.log('[WebTorrent] Found cached track in IndexedDB! Seeding to swarm...');
-            client.seed(cachedBlob);
+            client.seed(cachedBlob, { store: MemoryChunkStore });
             arrayBuffer = await cachedBlob.arrayBuffer();
           } else {
             arrayBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
@@ -662,12 +662,12 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
                   existing.once('ready', ready);
                   detach = () => existing.removeListener('ready', ready);
                 }
-              } else client.add(url, onTorrent);
+              } else client.add(url, { store: MemoryChunkStore }, onTorrent);
             });
           }
         } else if (url.startsWith('ws-p2p:')) {
           console.log('[WebSocket P2P] Requesting track from swarm...', url);
-          const { getTrack, saveTrack } = await import('../lib/idb');
+          const { getTrack, saveTrack } = await import('../lib/memoryAudio');
           const cachedBlob = await getTrack(url);
 
           if (cachedBlob) {
@@ -718,7 +718,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
                   return;
                 }
                 console.warn(
-                  `[WebSocket P2P] No seeders found. Falling back to yt-proxy for videoId: ${videoId}`
+                  `[WebSocket P2P] No seeders found. Fetching CDN audio for videoId: ${videoId}`
                 );
 
                 try {
@@ -844,11 +844,13 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
           }
         } else {
           if (url.startsWith('spotify-lazy:')) throw new Error('This track is still being resolved.');
+          const fetchStarted = performance.now();
           const result = await downloadTrack(url, roomId, {
             signal: controller.signal, priority: 'playback', title: trackTitle,
             onProgress: reportProgress,
           });
           arrayBuffer = await result.blob.arrayBuffer();
+          console.info('[AudioPrepare]', { phase: 'fetch', durationMs: Math.round(performance.now() - fetchStarted), bytes: result.blob.size, cached: result.cached });
         }
 
         if (!isCurrent()) return null;
@@ -867,7 +869,10 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
         try {
           // Pass arrayBuffer directly (no .slice(0)) so the Web Audio API
           // transfers it instead of copying — saves 6–8 MB at peak decode.
+          const decodeStarted = performance.now();
+          const byteLength = arrayBuffer.byteLength;
           decodedData = await audioCtxRef.current.decodeAudioData(arrayBuffer);
+          console.info('[AudioPrepare]', { phase: 'decode', durationMs: Math.round(performance.now() - decodeStarted), bytes: byteLength, contextState: audioCtxRef.current.state });
         } catch (decodeErr) {
           if (!isCurrent()) return null;
           trackDownloads.forget(url);
@@ -879,7 +884,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
           // transferred (detached) by decodeAudioData, so the reference is dead.
 
           {
-            const { removeTrack } = await import('../lib/idb');
+            const { removeTrack } = await import('../lib/memoryAudio');
             await removeTrack(url).catch(console.error);
           }
 
@@ -966,15 +971,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
           const idBefore = pendingSched.id;
           pendingScheduleRef.current = null;
           if (idBefore !== scheduleIdRef.current) return; // pauseAt was called during decode, abort
-          const clockOffset = pendingSched.clockOffset;
-          const serverNow = Date.now() + clockOffset;
-          const elapsed = Math.max(0, (serverNow - pendingSched.payload.startEpoch) / 1000);
-          const adjustedPayload = {
-            ...pendingSched.payload,
-            atEpoch: Date.now() + clockOffset + 100,
-            fromPosition: elapsed,
-          };
-          scheduleStartRef.current?.(adjustedPayload, clockOffset);
+          scheduleStartRef.current?.(pendingSched.payload, pendingSched.clockOffset);
         }
       })
       .catch((err) => {
@@ -1011,35 +1008,31 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     const idBefore = pending.id;
     pendingScheduleRef.current = null;
     if (idBefore !== scheduleIdRef.current) return; // pauseAt was called, abort
-    const clockOffset = pending.clockOffset;
-    const serverNow = Date.now() + clockOffset;
-    const elapsed = Math.max(0, (serverNow - pending.payload.startEpoch) / 1000);
-    const adjustedPayload = {
-      ...pending.payload,
-      atEpoch: Date.now() + clockOffset + 100,
-      fromPosition: elapsed,
-    };
-    scheduleStartRef.current?.(adjustedPayload, clockOffset);
+    scheduleStartRef.current?.(pending.payload, pending.clockOffset);
   }, [isReady]);
 
   useEffect(() => {
-    let intervalId: any;
+    let intervalId: ReturnType<typeof setInterval> | undefined;
+    const syncTime = () => {
+      if (document.hidden || !audioCtxRef.current) return;
+      const elapsed = Math.max(0, audioCtxRef.current.currentTime - startTimeRef.current) * playbackRateRef.current;
+      setCurrentTime(pauseOffsetRef.current + elapsed);
+    };
     if (isPlaying) {
-      intervalId = setInterval(() => {
-        if (audioCtxRef.current) {
-          const elapsed = Math.max(0, audioCtxRef.current.currentTime - startTimeRef.current) * playbackRateRef.current;
-          setCurrentTime(pauseOffsetRef.current + elapsed);
-        }
-      }, 250);
+      // 2Hz React tick cuts full-app re-renders in half; lyrics & progress bars read getTruePosition() at 60fps.
+      intervalId = setInterval(syncTime, 500);
+      document.addEventListener("visibilitychange", syncTime);
     }
     return () => {
       if (intervalId) clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", syncTime);
     };
   }, [isPlaying]);
 
   const scheduleStartRef = useRef<((payload: any, clockOffset: number) => Promise<void>) | null>(null);
 
   const scheduleStart = useCallback(async (payload: PlaybackSchedulePayload, clockOffset: number) => {
+    console.info('[AudioSchedule]', { ...scheduleArrival(payload, clockOffset, Date.now()), ready: !!audioBufferRef.current, contextState: audioCtxRef.current?.state ?? 'missing', visible: document.visibilityState === 'visible' });
     const key = payload.playbackInstanceId ?? String(payload.startEpoch);
     if (isPlayingRef.current && activeScheduleKeyRef.current === key &&
         isSameTrack(trackUrlRef.current, payload.trackUrl)) return;
@@ -1091,9 +1084,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
       document.dispatchEvent(new CustomEvent('audioEnded', { detail: { trackUrl: sourceUrl, playbackInstanceId: instance } }));
     };
     const latency = outputLatencyRef.current + manualLatencyRef.current;
-    const idealStart = context.currentTime + (payload.atEpoch - clockOffset - Date.now()) / 1000 - latency;
-    const start = Math.max(context.currentTime, idealStart);
-    const position = Math.max(0, Math.min(buffer.duration, payload.fromPosition + Math.max(0, context.currentTime - idealStart)));
+    const { start, position } = renderSchedule(payload, Date.now() + clockOffset, context.currentTime, latency, buffer.duration);
     source.start(start, position);
     sourceNodeRef.current = source;
     activeScheduleKeyRef.current = key;
@@ -1209,21 +1200,22 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     };
   }, [play, pause, seek]);
 
-  // Update OS System Media Control Position State slider
+  // Update OS System Media Control Position State slider (once per whole second)
+  const mediaSessionSecond = Math.floor(Math.max(0, currentTime));
   useEffect(() => {
     if (typeof window === "undefined" || !("mediaSession" in navigator)) return;
     if (!("setPositionState" in navigator.mediaSession)) return;
 
-    if (duration > 0 && Number.isFinite(duration) && Number.isFinite(currentTime)) {
+    if (duration > 0 && Number.isFinite(duration) && Number.isFinite(mediaSessionSecond)) {
       try {
         navigator.mediaSession.setPositionState({
           duration: Math.max(0, duration),
           playbackRate: 1,
-          position: Math.min(Math.max(0, currentTime), duration),
+          position: Math.min(mediaSessionSecond, duration),
         });
       } catch (e) {}
     }
-  }, [currentTime, duration]);
+  }, [mediaSessionSecond, duration]);
 
   const setPlaybackRate = useCallback((rate: number) => {
     // 1. Commit elapsed time at the OLD rate so getTruePosition() doesn't retroactively distort past time
@@ -1347,17 +1339,17 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     if (url.startsWith('magnet:')) {
       getWebTorrentClient().then(async client => {
         if (!client) return;
-        const { getTrack } = await import('../lib/idb');
+        const { getTrack } = await import('../lib/memoryAudio');
         if (await getTrack(url)) return;
 
         const existing = client.get(url);
         if (!existing) {
-          client.add(url, async (torrent: any) => {
+          client.add(url, { store: MemoryChunkStore }, async (torrent: any) => {
              const file = torrent.files.find((f: any) => f.name.endsWith('.mp3') || f.name.endsWith('.wav'));
              if (file) {
                 file.getBlob(async (err: any, blob: Blob) => {
                   if (!err) {
-                    const { saveTrack } = await import('../lib/idb');
+                    const { saveTrack } = await import('../lib/memoryAudio');
                     saveTrack(url, blob).catch(() => {});
                   }
                 });

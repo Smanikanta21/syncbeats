@@ -23,6 +23,7 @@ async function main() {
   const users = await Promise.all(['alice', 'bob'].map(name => db.user.create({ data: { email: `${name}-${suffix}@example.invalid`, name } })));
   const app = express(); const http = createServer(app); const io = new Server(http);
   io.on('connection', socket => updates.registerAccountUpdates(socket));
+  app.set('io', io);
   app.use(express.json()); app.use(updates.accountUpdateNotifications(io)); app.use('/api/playlists', routes);
   http.listen(0, '127.0.0.1'); await once(http, 'listening');
   const base = `http://127.0.0.1:${(http.address() as any).port}`;
@@ -52,7 +53,7 @@ async function main() {
     check(original.userId === users[0].id && original.sourceType === 'APPLE_MUSIC' && original.sourceId === payload.sourceId, 'Playlist belongs to the authenticated account');
     check(original.tracks[0].sourceId === 'i.0' && original.tracks[0].song?.album === 'Fixture album' && original.tracks[0].song?.duration === 193 && original.tracks[0].song?.albumArt === payload.tracks[0].albumArt, 'Stable identity, album, artwork and duration reach the database');
     await new Promise(resolve => setTimeout(resolve, 80));
-    check(notices[0].some(n => n.kind === 'library') && notices[1].length === 0, 'Only the account devices receive library invalidations');
+    check(notices[0].length === 1 && notices[0][0].kind === 'library' && notices[0][0].resources.includes('playlists') && notices[1].length === 0, 'Only the account devices receive library invalidations');
     const retry = await call(endpoint, 'POST', payload);
     check(retry.body.playlistId === id && retry.body.added === 0 && retry.body.trackCount === 2, 'Repeated import is idempotent');
     const concurrent = await Promise.all([call(endpoint, 'POST', payload), call(endpoint, 'POST', payload)]);

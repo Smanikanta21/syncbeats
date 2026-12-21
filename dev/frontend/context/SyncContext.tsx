@@ -37,6 +37,12 @@ interface SyncCtx {
   setPrevTrack: (fn: () => void) => void;
   prefetch: PrefetchState;
   setPrefetch: (v: PrefetchState) => void;
+  localOnlyMode: boolean;
+  setLocalOnlyMode: (v: boolean) => void;
+  playOnThisDevice: boolean;
+  setPlayOnThisDevice: (v: boolean) => void;
+  enqueueLocalTrack: (track: { trackUrl: string; title: string; artist?: string; thumbnail?: string; metadataSource?: 'library' }, playNow: boolean) => void;
+  setEnqueueLocalTrack: (fn: (track: { trackUrl: string; title: string; artist?: string; thumbnail?: string; metadataSource?: 'library' }, playNow: boolean) => void) => void;
 }
 
 const Ctx = createContext<SyncCtx>({
@@ -54,6 +60,12 @@ const Ctx = createContext<SyncCtx>({
   setPlay: () => {}, setPause: () => {}, setSeek: () => {}, setNextTrack: () => {}, setPrevTrack: () => {},
   prefetch: { nextTrackProgress: 0, nextTrackTitle: null, isPrefetching: false },
   setPrefetch: () => {},
+  localOnlyMode: false,
+  setLocalOnlyMode: () => {},
+  playOnThisDevice: true,
+  setPlayOnThisDevice: () => {},
+  enqueueLocalTrack: () => {},
+  setEnqueueLocalTrack: () => {},
 });
 
 export function SyncProvider({ children }: { children: ReactNode }) {
@@ -73,6 +85,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   const [nextTrack, setNextTrack] = useState<() => void>(() => () => {});
   const [prevTrack, setPrevTrack] = useState<() => void>(() => () => {});
   const [prefetch, setPrefetch] = useState<PrefetchState>({ nextTrackProgress: 0, nextTrackTitle: null, isPrefetching: false });
+  const [localOnlyMode, setLocalOnlyMode] = useState(false);
+  const [playOnThisDevice, setPlayOnThisDevice] = useState(true);
+  const [enqueueLocalTrack, setEnqueueLocalTrack] = useState<(track: { trackUrl: string; title: string; artist?: string; thumbnail?: string; metadataSource?: 'library' }, playNow: boolean) => void>(() => () => {});
 
   return (
     <Ctx.Provider value={{
@@ -88,6 +103,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       deviceSyncProgress, setDeviceSyncProgress,
       play, setPlay, pause, setPause, seek, setSeek, nextTrack, setNextTrack, prevTrack, setPrevTrack,
       prefetch, setPrefetch,
+      localOnlyMode, setLocalOnlyMode,
+      playOnThisDevice, setPlayOnThisDevice,
+      enqueueLocalTrack, setEnqueueLocalTrack,
     }}>
       {children}
     </Ctx.Provider>

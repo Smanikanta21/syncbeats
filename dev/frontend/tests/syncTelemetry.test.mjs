@@ -55,7 +55,7 @@ test('rapid snapshots still flush fresh drift, and reconnect cannot mix old sess
     isAudioUnlocked: () => true,
   } };
   const options = {
-    syncRef, clockOffsetRef: { current: 42 }, lastBurstRttsRef: { current: [278, 279, 280] },
+    syncRef, clockOffsetRef: { current: 42 }, lastBurstRttsRef: { current: [278, 279, 280, 301] },
     roomId: 'room-a', sessionId: 'session-a', networkQuality: 'poor', snapshot: { participants: [{}] },
   };
   const RenderTelemetry = () => {
@@ -78,6 +78,7 @@ test('rapid snapshots still flush fresh drift, and reconnect cannot mix old sess
   assert.equal(timerStarts, 1);
   flush();
   assert.deepEqual(sent[0].driftSamples, [10, 40]);
+  assert.equal(sent[0].rttMedianMs, 279.5);
   assert.equal(sent[0].correctionsCount, 1);
   assert.equal(sent[0].participantCount, 2);
   assert.equal(sent[0].networkQuality, 'fair');

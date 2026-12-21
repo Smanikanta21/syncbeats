@@ -70,6 +70,7 @@ CLAUDE.md
 snapshots/
 *.sql
 !dev/syncbeats-server/prisma/migrations/**/migration.sql
+!dev/syncbeats-server/tooling/benchmark-search.sql
 
 # Xcode / Swift / macOS
 *.xcuserdata/

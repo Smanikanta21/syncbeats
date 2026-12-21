@@ -33,6 +33,9 @@ services:
       TELEMETRY_DATABASE_URL: ${TELEMETRY_DATABASE_URL:-postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}}
       # Auth
       JWT_SECRET: ${JWT_SECRET}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_TRACE_RATE: ${SENTRY_TRACE_RATE:-0.05}
+      SENTRY_PROFILE_RATE: ${SENTRY_PROFILE_RATE:-0}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
       FRONTEND_URL: ${FRONTEND_URL}
@@ -47,7 +50,6 @@ services:
       RAPID_API_KEY: ${RAPID_API_KEY:-}
       RAPID_API_KEYS: ${RAPID_API_KEYS:-}
     volumes:
-      - uploads:/app/uploads
       - ./yt-dlp-cache:/root/.cache/yt-dlp
 
   frontend:
@@ -83,7 +85,6 @@ services:
 
 volumes:
   pgdata:
-  uploads:
 
 networks:
   default:

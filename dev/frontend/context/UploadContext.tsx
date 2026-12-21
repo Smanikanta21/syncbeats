@@ -1,7 +1,7 @@
 "use client";
 
 // context/UploadContext.tsx
-// Shares IndexedDB cache status, upload metadata triggers, and real-time Socket.io P2P chunk transfers.
+// Shares RAM-held file references, upload metadata and Socket.io P2P chunks.
 
 import {
   createContext, useContext, useState, useCallback, useEffect, useRef,
@@ -86,9 +86,9 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       publish({ ...operation, trackUrl, progress: 40 });
 
       // Save directly to IndexedDB so we become the active "seeder"
-      const { saveTrack } = await import('../lib/idb');
-      if (!await saveTrack(trackUrl, file, title)) {
-        throw new Error('This file could not be saved on your device. Free some storage and try again.');
+      const { rememberLocalFile } = await import('../lib/memoryAudio');
+      if (!await rememberLocalFile(trackUrl, file)) {
+        throw new Error('This file could not be prepared in memory. Please select it again.');
       }
 
       publish({ ...operation, trackUrl, progress: 80 });
@@ -150,7 +150,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     // We reply instantly so the requester can open a direct pipe to us.
     const handleCheckCache = async ({ requesterSocketId, videoId }: { requesterSocketId: string; videoId: string }) => {
       try {
-        const { getCachedYouTubeTrack } = await import('../lib/idb');
+        const { getCachedYouTubeTrack } = await import('../lib/memoryAudio');
         const blob = await getCachedYouTubeTrack(videoId);
         if (blob) {
           socket.emit('track:cache_available', { targetSocketId: requesterSocketId, videoId });
@@ -160,11 +160,13 @@ export function UploadProvider({ children }: { children: ReactNode }) {
 
     // ── File-request responder (seeder) ─────────────────────────────────────────
     const handleRequestFile = async ({ requesterSocketId, trackUrl }: { requesterSocketId: string, roomId: string, trackUrl: string }) => {
+      // Online songs come from their CDN, never through this local-file relay.
+      if (ytId(trackUrl)) return;
       try {
         // ── Resolve the IDB key regardless of URL scheme ─────────────────────
         // Tracks are stored by videoId (e.g. 'h_VCgsWLmY4') for youtube: scheme,
         // or by full trackUrl for ws-p2p: and magnet: schemes.
-        const { getCachedYouTubeTrack, getTrack } = await import('../lib/idb');
+        const { getCachedYouTubeTrack, getTrack } = await import('../lib/memoryAudio');
         const videoId = ytId(trackUrl);
 
         const file: Blob | null = videoId

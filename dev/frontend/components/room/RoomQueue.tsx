@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { motion } from "framer-motion";
-import { Music2, Shuffle, Repeat, Repeat1, Plus, Trash2, RotateCcw, Star, MoreHorizontal, Search } from "lucide-react";
+import { Music2, Shuffle, Repeat, Repeat1, Infinity as AutoplayIcon, Plus, Trash2, RotateCcw, Star, MoreHorizontal, Search } from "lucide-react";
 import type { TrackQueueItem } from "../../lib/types";
 import { SortableTrackItem, TrackItemRow, cleanTitle, ytThumb } from "../SortableTrackItem";
 import { ConfirmModal } from "../ConfirmModal";
@@ -43,14 +43,23 @@ interface RoomQueueProps {
   isPlaying?: boolean;
   shuffle: boolean;
   repeatMode: "off" | "all" | "track";
+  autoplay?: boolean;
   onToggleShuffle: () => void;
   onToggleRepeat: () => void;
+  onToggleAutoplay?: () => void;
+  localOnlyMode?: boolean;
+  onEnqueueLocalTrack?: (track: { trackUrl: string; title: string; artist?: string; thumbnail?: string; metadataSource?: 'library' }, playNow: boolean) => void;
+  onReorderLocalQueue?: (itemId: string, newIndex: number) => void;
+  onClearLocalQueue?: () => void;
+  onResetRoom?: () => void;
   jumpingTrackId?: string | null;
 }
 
 export function RoomQueue({
   queue, isHost, roomId, onTrackSelect, onAddSong, onRemoveTrack,
-  shuffle, repeatMode, onToggleShuffle, onToggleRepeat, jumpingTrackId, isPlaying = false
+  shuffle, repeatMode, autoplay = true, onToggleShuffle, onToggleRepeat, onToggleAutoplay,
+  localOnlyMode = false, onEnqueueLocalTrack, onReorderLocalQueue, onClearLocalQueue, onResetRoom,
+  jumpingTrackId, isPlaying = false
 }: RoomQueueProps) {
   const { query } = useRoomSearch(roomId);
   const songsPanelId = `room-songs-${roomId}`;
@@ -70,10 +79,12 @@ export function RoomQueue({
   const currentIndex = optimisticQueue.findIndex(q => q.isCurrent);
   const needle = query.trim().toLocaleLowerCase();
   const matches = (item: TrackQueueItem) => !needle || `${cleanTitle(item.title)} ${item.artist || ""}`.toLocaleLowerCase().includes(needle);
-  const selectedSongs = view === "history" ? optimisticQueue.filter(q => q.playedAt && !q.isCurrent) : optimisticQueue.filter(q => q.isCurrent || !q.playedAt);
+  const selectedSongs = view === "history"
+    ? optimisticQueue.filter(q => q.playedAt && !q.isCurrent)
+    : optimisticQueue.filter((q, idx) => q.isCurrent || (!q.playedAt && (currentIndex < 0 || idx > currentIndex)));
   const visibleSongs = selectedSongs.filter(matches);
   const currentSong = currentIndex >= 0 ? optimisticQueue[currentIndex] : null;
-  const draggableQueue = optimisticQueue.filter(q => !q.playedAt && !q.isCurrent);
+  const draggableQueue = optimisticQueue.filter((q, idx) => !q.playedAt && !q.isCurrent && (currentIndex < 0 || idx > currentIndex));
 
   // Row numbers are full-queue positions. History is no longer a prefix slice, so a
   // section-local index would misnumber every row — look the real one up instead.
@@ -136,6 +147,11 @@ export function RoomQueue({
       const reordered = arrayMove(optimisticQueue, oldFullIdx, newFullIdx);
       setOptimisticQueue(reordered);
 
+      if (localOnlyMode) {
+        onReorderLocalQueue?.(active.id as string, newFullIdx);
+        return;
+      }
+
       try {
         await roomsApi.reorderQueue(roomId, active.id as string, newFullIdx);
       } catch (err) {
@@ -177,6 +193,16 @@ export function RoomQueue({
   const [promptTrack, setPromptTrack] = useState<TrackQueueItem | null>(null);
 
   const executeEnqueueAndPlay = async (track: TrackQueueItem, playNow: boolean) => {
+    if (localOnlyMode && onEnqueueLocalTrack && track.trackUrl) {
+      onEnqueueLocalTrack({
+        trackUrl: track.trackUrl,
+        title: track.title,
+        artist: track.artist,
+        thumbnail: track.thumbnail,
+        metadataSource: track.metadataSource === 'library' ? 'library' : undefined,
+      }, playNow);
+      return;
+    }
     try {
       const res = await roomsApi.enqueueYoutube(roomId, track.trackUrl || "", track.title, {
         artist: track.artist, thumbnail: track.thumbnail, metadataSource: track.metadataSource,
@@ -204,8 +230,12 @@ export function RoomQueue({
         if (isClearing) return;
         setIsClearing(true);
         try {
-          await roomsApi.clearQueue(roomId);
-          await new Promise(r => setTimeout(r, 600));
+          if (localOnlyMode) {
+            onClearLocalQueue?.();
+          } else {
+            await roomsApi.clearQueue(roomId);
+            await new Promise(r => setTimeout(r, 600));
+          }
         } catch (err) {
           console.error("Failed to clear queue", err);
         } finally {
@@ -228,7 +258,11 @@ export function RoomQueue({
         setIsResetting(true);
         setOptimisticQueue([]);
         try {
-          await roomsApi.reset(roomId);
+          if (localOnlyMode && onResetRoom) {
+            onResetRoom();
+          } else {
+            await roomsApi.reset(roomId);
+          }
         } catch (err) {
           console.error("Failed to reset room", err);
         } finally {
@@ -401,6 +435,19 @@ export function RoomQueue({
                   >
                     {repeatMode === "track" ? <Repeat1 className="w-4 h-4" /> : <Repeat className="w-4 h-4" />}
                   </button>
+                  {onToggleAutoplay && (
+                    <button
+                      onClick={onToggleAutoplay}
+                      aria-pressed={autoplay}
+                      title={autoplay ? "Autoplay On (auto-picks music matched to room)" : "Autoplay Off"}
+                      className={cn(
+                        "flex-1 h-9 rounded-full flex items-center justify-center transition-all",
+                        autoplay ? "bg-foreground text-background" : "bg-foreground/10 text-foreground/80 hover:bg-foreground/15"
+                      )}
+                    >
+                      <AutoplayIcon className="w-4 h-4" />
+                    </button>
+                  )}
                   <button 
                     onClick={onAddSong}
                     title="Add Song"

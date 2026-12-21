@@ -1,39 +1,24 @@
 import { Router, Request, Response } from 'express';
 import path from 'path';
-import fs from 'fs';
+import fs from 'node:fs/promises';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
+import prisma from '../db/prisma';
 import { PrismaClient } from '@prisma/client';
 
-// ── Dedicated Telemetry DB Client ────────────────────────────────────────────
-// Keeps telemetry writes routed to the VM local database (or TELEMETRY_DATABASE_URL)
-// so high-frequency training data does not burden the primary Neon app database.
-const telemetryPrisma = new PrismaClient({
-  datasources: {
-    db: {
-      url: process.env.TELEMETRY_DATABASE_URL || process.env.DATABASE_URL,
-    },
-  },
-  log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+// Share the application pool unless an operator configured a separate database.
+const telemetryUrl = process.env.TELEMETRY_DATABASE_URL;
+const telemetryPrisma = telemetryUrl && telemetryUrl !== process.env.DATABASE_URL
+  ? new PrismaClient({ datasources: { db: { url: telemetryUrl } } })
+  : prisma;
+
+// Devices on one Wi-Fi network share an address. Cap total work and let each
+// session report independently, including after a Socket.IO reconnection.
+const addressLimit = rateLimit({ windowMs: 10_000, limit: 30, legacyHeaders: false });
+const sessionLimit = rateLimit({
+  windowMs: 9000, limit: 1, legacyHeaders: false,
+  keyGenerator: req => JSON.stringify([ipKeyGenerator(req.ip ?? ''), req.body.sessionId]),
+  message: { error: 'Please wait before sending another session report.' },
 });
-
-// ── Simple in-memory rate limiter (per IP, 1 req / 10s) ──────────────────────
-const lastSeen = new Map<string, number>();
-const RATE_LIMIT_MS = 9_000; // allow slightly under 10s to handle clock jitter
-
-function rateLimit(ip: string): boolean {
-  const now = Date.now();
-  const last = lastSeen.get(ip) ?? 0;
-  if (now - last < RATE_LIMIT_MS) return false;
-  lastSeen.set(ip, now);
-  return true;
-}
-
-// Prune rate-limit map every 5 min to avoid unbounded memory growth
-setInterval(() => {
-  const cutoff = Date.now() - 60_000;
-  for (const [ip, ts] of lastSeen) {
-    if (ts < cutoff) lastSeen.delete(ip);
-  }
-}, 5 * 60_000);
 
 // ── Payload shape (mirrors useSyncTelemetry.ts on the frontend) ──────────────
 interface SyncTelemetryPayload {
@@ -64,7 +49,7 @@ interface SyncTelemetryPayload {
 function isValidPayload(b: any): b is SyncTelemetryPayload {
   return (
     b !== null && typeof b === 'object' &&
-    typeof b.sessionId        === 'string' && b.sessionId.length > 0 &&
+    typeof b.sessionId        === 'string' && b.sessionId.length > 0 && b.sessionId.length <= 128 &&
     typeof b.roomId           === 'string' && b.roomId.length > 0 &&
     typeof b.networkQuality   === 'string' &&
     typeof b.rttMedianMs      === 'number' &&
@@ -87,28 +72,14 @@ function isValidPayload(b: any): b is SyncTelemetryPayload {
 export function createTelemetryRoutes(): Router {
   const router = Router();
 
-  /**
-   * POST /telemetry/sync
-   * Accepts a 10-second telemetry batch from the SyncController.
-   * Rate-limited to 1 request per IP per ~10 seconds.
-   * No auth required — anonymous sessions are valuable training data.
-   */
-  router.post('/sync', async (req: Request, res: Response) => {
-    const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim()
-      ?? req.socket.remoteAddress
-      ?? 'unknown';
-
-    if (!rateLimit(ip)) {
-      res.status(429).json({ error: 'Rate limit: one telemetry batch per 10s' });
-      return;
-    }
-
-    const body = req.body;
-    if (!isValidPayload(body)) {
+  router.post('/sync', addressLimit, (req, res, next) => {
+    if (!isValidPayload(req.body)) {
       res.status(400).json({ error: 'Invalid telemetry payload' });
       return;
     }
-
+    next();
+  }, sessionLimit, async (req: Request, res: Response) => {
+    const body: SyncTelemetryPayload = req.body;
     try {
       await telemetryPrisma.syncTelemetry.create({
         data: {
@@ -145,15 +116,13 @@ export function createTelemetryRoutes(): Router {
     }
   });
 
-  router.post('/log', (req: Request, res: Response) => {
+  router.post('/log', addressLimit, async (req: Request, res: Response) => {
     const { device, msg } = req.body;
     try {
       const logDir = process.env.LOGS_DIR || path.join(process.cwd(), 'logs');
-      if (!fs.existsSync(logDir)) {
-        fs.mkdirSync(logDir, { recursive: true });
-      }
+      await fs.mkdir(logDir, { recursive: true });
       const logPath = path.join(logDir, 'device_logs.txt');
-      fs.appendFileSync(logPath, `[${device}] ${msg}\n`);
+      await fs.appendFile(logPath, `[${device}] ${msg}\n`);
     } catch {
       // Ignore logging failure in container
     }

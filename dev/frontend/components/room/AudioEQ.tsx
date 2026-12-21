@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useCallback, useEffect, useState, useMemo, useId } from "react";
-import { SlidersHorizontal, RotateCcw, ChevronDown, Lightbulb, Settings, Check, Mic2 } from "lucide-react";
+import { SlidersHorizontal, RotateCcw, ChevronDown, Settings, Check, Mic2 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useSettings, AppSettings } from "../../hooks/useSettings";
 import { useVisualizer } from "../../context/VisualizerContext";
@@ -9,6 +9,7 @@ import { getSocket } from "../../lib/socket";
 import { cn } from "../../lib/utils";
 import { HoverExpandPill } from "../HoverExpandPill";
 import { SyncedLyrics } from "./SyncedLyrics";
+import { usePageVisible } from '../../hooks/usePageVisible';
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    Apple AirPods-style EQ + Ambient Visualizer
@@ -56,6 +57,8 @@ interface AudioEQProps {
   trackArtist?: string | null;
   currentTime?: number;
   duration?: number;
+  isPlaying?: boolean;
+  getPosition?: () => number;
 }
 
 /* ─── Build logarithmic bin-to-bar mapping table ─────────────────────────
@@ -190,8 +193,9 @@ function catmullRom(pts: [number, number][], tension = 0.38): string {
   return d;
 }
 
-export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trackTitle, trackArtist, currentTime, duration }: AudioEQProps) {
-  const { settings, updateSettings } = useSettings();
+export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trackTitle, trackArtist, currentTime, duration, isPlaying = false, getPosition }: AudioEQProps) {
+  const { settings } = useSettings();
+  const pageVisible = usePageVisible();
   const { dataRef } = useVisualizer();
 
   const tabsId = useId();
@@ -203,6 +207,7 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
   const rafRef      = useRef<number>(0);
   const smoothedRef = useRef<Float32Array>(new Float32Array(VIS_BARS).fill(0));
   const logMapRef   = useRef<Array<[number, number]> | null>(null);
+  const lastFftBinsRef = useRef<number>(0);
 
   const [svgSize, setSvgSize] = useState({ w: 600, h: 180 });
   const [dragging, setDragging] = useState<number | null>(null);
@@ -267,12 +272,21 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
   useEffect(() => {
     if (!canvasNode) return;
+    if (!pageVisible || !isPlaying || activeTab !== 'eq') {
+      canvasNode.getContext('2d')?.clearRect(0, 0, canvasNode.width, canvasNode.height);
+      smoothedRef.current.fill(0);
+      return;
+    }
 
-    const draw = () => {
-      const ctx = canvasNode.getContext("2d");
-      if (!ctx) { rafRef.current = requestAnimationFrame(draw); return; }
+    let lastFrame = 0;
+    const ctx = canvasNode.getContext('2d');
+    if (!ctx) return;
 
-      const dpr = window.devicePixelRatio || 1;
+    const draw = (now: number) => {
+      if (now - lastFrame < 1000 / 30 - 0.5) { rafRef.current = requestAnimationFrame(draw); return; }
+      lastFrame = now;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const cw  = canvasNode.clientWidth;
       const ch  = canvasNode.clientHeight;
       if (canvasNode.width !== cw * dpr || canvasNode.height !== ch * dpr) {
@@ -286,10 +300,11 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
       const playing = dataRef.current.isPlaying;
       const sm      = smoothedRef.current;
 
-      // Build log-bin map lazily
+      // Build log-bin map lazily (and rebuild if analyser FFT size changes)
       const fftBins = raw ? raw.length : 512;
-      if (!logMapRef.current || logMapRef.current.length !== VIS_BARS) {
+      if (!logMapRef.current || logMapRef.current.length !== VIS_BARS || lastFftBinsRef.current !== fftBins) {
         logMapRef.current = buildLogBinMap(VIS_BARS, fftBins, 48000);
+        lastFftBinsRef.current = fftBins;
       }
       const logMap = logMapRef.current;
 
@@ -382,7 +397,7 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
 
     rafRef.current = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [canvasNode, eqGains, dataRef, settings]);
+  }, [canvasNode, eqGains, dataRef, settings, pageVisible, isPlaying, activeTab]);
 
   /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
      Drag interaction & Socket sync
@@ -457,8 +472,9 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
     <div className="w-full h-full min-h-0 flex flex-col relative select-none">
 
       {/* This header stays outside both the scroll area and the tab exit animation. */}
+      <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2">
       <div role="tablist" aria-label="Lyrics and equalizer"
-        className="relative shrink-0 ml-auto mb-2 flex items-center gap-1 bg-foreground/8 rounded-full p-1 border border-foreground/10 z-50"
+        className="relative shrink-0 ml-auto flex items-center gap-1 bg-foreground/8 rounded-full p-1 border border-foreground/10 z-50"
         onKeyDown={event => {
           if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
           event.preventDefault();
@@ -497,6 +513,7 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
         >
           <SlidersHorizontal className="w-4 h-4" />
         </button>
+      </div>
       </div>
 
       {/* ── Header ─────────────────────────────────────────────────────── */}
@@ -561,14 +578,6 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
         )}
 
         <div className="flex items-center gap-1 shrink-0">
-          <HoverExpandPill
-            icon={Lightbulb}
-            label="Ambient"
-            onClick={() => updateSettings({ ambientEnabled: settings.ambientEnabled !== false ? false : true })}
-            active={settings.ambientEnabled !== false}
-            activeColor="bg-foreground text-background shadow-md border-foreground/30"
-            title={settings.ambientEnabled !== false ? "Disable Ambient Light" : "Enable Ambient Light"}
-          />
           {onOpenVisuals && (
             <HoverExpandPill
               icon={Settings}
@@ -598,6 +607,7 @@ export function AudioEQ({ eqGains, setEqBand, setAllEqBands, onOpenVisuals, trac
               currentTime={currentTime ?? 0}
               duration={duration}
               dataRef={dataRef}
+              getPosition={getPosition}
             />
           </motion.div>
         ) : (

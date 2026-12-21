@@ -74,3 +74,18 @@ Website: <https://syncbeats.in>
 Configured topics: `music`, `music-player`, `audio-synchronization`, `synchronized-playback`, `multi-device`, `web-audio`, `socket-io`, `real-time`, `typescript`, `nextjs`, `react`, `nodejs`, `postgresql`, `prisma`, `self-hosted`, `pwa`.
 
 Topics are searchable descriptors, not a ranking guarantee. Improve discoverability with a working demo, a clear README, reliable setup, useful release notes, and responsive contributor reviews. Use Git tags for actual versions and releases, not keyword promotion. A screenshot or short demo showing a real room on multiple devices is a useful launch asset when that behavior has been verified.
+
+## Show the project to developers
+
+Lead with a short recording of a verified room. Show three devices joining, playing the same original loop, seeking, then recovering one disconnected device. Label the devices and network. If you only have the landing-page demo, label the device tiles as simulated. Link to the exact revision tested and the [measurement guide](PERFORMANCE.md).
+
+1. **GitHub first.** After review, include the recording, setup link, migration requirement, timing table and known limits in the release notes. Pin a discussion if enabled, or open a tracking issue for playback reports. Link both from the README.
+2. **Give contributors one small task.** Suggested first issues include checking the setup on a clean Linux machine, adding a keyboard test for saved-song search, or documenting a polling-only proxy configuration. Include an expected result and a command to verify it.
+3. **Share one useful experiment per community.** For self-hosting groups, show the minimal stack and installation. For Web Audio and Node.js groups, show the clock equations and benchmark commands. Use communities that allow project posts. Collect results in one GitHub thread so fixes can be traced back to a reproducible example.
+4. **Follow up.** After a week, summarize successful installs, failures and device combinations. Link fixes back to reports. Prioritize reproducible playback failures and first-run blockers.
+
+### Draft announcement
+
+> SyncBeats is an open-source music room you can host yourself. Join from a few browsers, share a queue and try a synchronized seek. We’ve published the clock math, a synthetic 100,000-song search benchmark and a three-client network test. We’d love help checking how playback recovers when one device leaves Wi-Fi and comes back. Share your browser, device, network and what you heard. Please remove personal data and tokens from logs.
+>
+> [Try the demo](https://www.syncbeats.in) · [Run locally](https://github.com/Smanikanta21/syncbeats#run-it-locally) · [Report a result](https://github.com/Smanikanta21/syncbeats/issues/new/choose)

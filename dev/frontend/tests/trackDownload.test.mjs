@@ -5,6 +5,69 @@ import { loadTypeScript } from './loadTypeScript.mjs';
 
 const { TrackDownloadPool } = loadTypeScript('lib/trackDownload.ts');
 const options = { trackUrl: 'youtube:abcdefghijk', url: 'https://audio.invalid/fixture', priority: 'prefetch' };
+
+test('audio downloads directly from the CDN and API authorization stays on the resolver', async () => {
+  const calls = [];
+  const pool = new TrackDownloadPool({ read: async () => null, write: async () => false,
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      return calls.length === 1
+        ? Response.json({ url: 'https://cdn.invalid/song.m4a', provider: 'rapidapi' })
+        : new Response('cdn audio', { headers: { 'Content-Type': 'audio/mp4' } });
+    } });
+  const result = await pool.load({ ...options, resolveUrl: true,
+    url: 'https://api.invalid/rooms/123456/yt-resolve?videoId=abcdefghijk&format=json',
+    headers: { Authorization: 'Bearer fixture-token' } });
+  assert.equal(await result.blob.text(), 'cdn audio');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer fixture-token');
+  assert.equal(calls[0].init.cache, 'no-store');
+  assert.equal(calls[1].url, 'https://cdn.invalid/song.m4a');
+  assert.equal(calls[1].init.headers, undefined);
+  assert.equal(calls[1].init.credentials, 'omit');
+});
+
+test('a rejected YouTube CDN URL resolves the alternate CDN without an audio proxy', async () => {
+  const calls = [];
+  const pool = new TrackDownloadPool({ read: async () => null, write: async () => true,
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      if (calls.length === 1) return Response.json({ url: 'https://youtube.invalid/expired', provider: 'yt-dlp' });
+      if (calls.length === 2) return new Response(null, { status: 403 });
+      if (calls.length === 3) return Response.json({ url: 'https://cdn.invalid/fresh.m4a', provider: 'rapidapi' });
+      return new Response('fresh audio');
+    } });
+  const api = 'https://api.invalid/yt-resolve?videoId=abcdefghijk&format=json';
+  const result = await pool.load({ ...options, url: api, resolveUrl: true });
+  assert.equal(await result.blob.text(), 'fresh audio');
+  assert.deepEqual(calls.map(call => call.url), [api, 'https://youtube.invalid/expired',
+    api + '&provider=rapidapi', 'https://cdn.invalid/fresh.m4a']);
+  assert.ok(calls.every(call => !call.url.includes('yt-proxy')));
+});
+
+test('an invalid resolver URL is rejected before any audio request', async () => {
+  let requests = 0;
+  const pool = new TrackDownloadPool({ read: async () => null, write: async () => true,
+    fetch: async () => { requests++; return Response.json({ url: 'http://cdn.invalid/song', provider: 'rapidapi' }); } });
+  await assert.rejects(pool.load({ ...options, resolveUrl: true }), /valid CDN URL/);
+  assert.equal(requests, 1);
+});
+
+test('cancelling CDN resolution stops before an audio fetch', async () => {
+  let requests = 0;
+  const controller = new AbortController();
+  const pool = new TrackDownloadPool({ read: async () => null, write: async () => true,
+    fetch: async (_url, init) => {
+      requests++;
+      return new Promise((_resolve, reject) => init.signal.addEventListener('abort',
+        () => reject(new DOMException('Cancelled', 'AbortError')), { once: true }));
+    } });
+  const result = assert.rejects(pool.load({ ...options, resolveUrl: true, signal: controller.signal }), { name: 'AbortError' });
+  await nextTurn();
+  controller.abort();
+  await result;
+  assert.equal(requests, 1);
+});
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((a, b) => { resolve = a; reject = b; });

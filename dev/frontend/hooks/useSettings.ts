@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useAuth } from "../context/AuthContext";
 import { authApi } from "../lib/api";
+import { mergeAccountSettings } from '../lib/settingsMerge';
 
 export interface IslandCustomizerSettings {
   glowColor: "violet" | "cyan" | "emerald" | "amber" | "dark" | "none";
@@ -64,9 +65,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     autoShrinkDelaySec: 6,
     showAlbumArt: true,
   },
-  // On by default now that something consumes it: FluidField reads the current
-  // track's cover through extractTwoColorsFromImage and dyes the fluid with it.
-  // This flag existed and did nothing before that.
+  // Palette preferences can sync across devices. Background mode and consent
+  // for the GPU effect live separately in useAmbientMode on each device.
   dynamicBackgroundColors: true,
   gradientSettings: {
     presetName: "Cyber Neon",
@@ -255,31 +255,7 @@ export function useSettings() {
             localSettings = JSON.parse(localStr);
           } catch {}
         }
-        const merged: AppSettings = {
-          ...DEFAULT_SETTINGS,
-          ...dbSettings,
-          ...localSettings,
-          islandCustomizer: {
-            ...DEFAULT_SETTINGS.islandCustomizer,
-            ...(dbSettings.islandCustomizer || {}),
-            ...(localSettings.islandCustomizer || {}),
-          },
-          gradientSettings: {
-            ...DEFAULT_SETTINGS.gradientSettings,
-            ...(dbSettings.gradientSettings || {}),
-            ...(localSettings.gradientSettings || {}),
-          },
-          ambientColors: {
-            ...DEFAULT_SETTINGS.ambientColors,
-            ...(dbSettings.ambientColors || {}),
-            ...(localSettings.ambientColors || {}),
-          },
-          ambientPositions: {
-            ...DEFAULT_SETTINGS.ambientPositions,
-            ...(dbSettings.ambientPositions || {}),
-            ...(localSettings.ambientPositions || {}),
-          },
-        };
+        const merged: AppSettings = mergeAccountSettings(DEFAULT_SETTINGS, localSettings, dbSettings);
         if (JSON.stringify(merged) !== JSON.stringify(settingsRef.current)) {
           setSettingsState(merged);
           settingsRef.current = merged;

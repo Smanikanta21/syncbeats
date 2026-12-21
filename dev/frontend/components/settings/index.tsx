@@ -8,7 +8,7 @@ import { useSettings, GradientNode, DEFAULT_SETTINGS, type AppSettings } from ".
 import { useAuth } from "../../context/AuthContext";
 import { cn } from "../../lib/utils";
 import { RoomPreview } from "./RoomPreview";
-import { AmbientModeControl } from "../room/AmbientModeControl";
+import { AmbientModeControl } from '../room/AmbientModeControl';
 import { DEFAULT_NODE_POSITIONS, AUDIO_BAND_NAMES, GRADIENT_PRESETS, getVisiblePresets } from "./presets";
 
 interface SettingsPanelProps {
@@ -105,7 +105,9 @@ export function SettingsPanel({
 
   const handleRestoreDefaults = () => {
     const { audioLatencyOffsetMs, syncAggressiveness, ...appearanceDefaults } = DEFAULT_SETTINGS;
-    updateSettings(onlyAudio ? { audioLatencyOffsetMs, syncAggressiveness } : onlyVisuals ? appearanceDefaults : DEFAULT_SETTINGS);
+    updateSettings(onlyAudio
+      ? { audioLatencyOffsetMs, syncAggressiveness }
+      : onlyVisuals ? appearanceDefaults : DEFAULT_SETTINGS);
   };
 
   return (
@@ -587,7 +589,6 @@ export function SettingsPanel({
             </button>
           </div>
         </section>
-
         )}
 
         {!onlyVisuals && (
@@ -730,42 +731,10 @@ export function SettingsPanel({
                 <h3 className="text-lg font-bold text-foreground">Dynamic Island Customizer</h3>
               </div>
               <p className="text-xs text-foreground/60 mb-4">
-                Customize the glow theme, artwork display, and auto-shrink behavior of your Dynamic Island player.
+                Customize the artwork display and auto-shrink behavior of your Dynamic Island player.
               </p>
 
               <div className="space-y-4">
-                {/* Glow Accent Theme */}
-                <div>
-                  <label className="text-[10px] font-semibold text-foreground/40 block mb-2">Glow Accent Theme</label>
-                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
-                    {[
-                      { id: "violet", label: "Violet", color: "bg-purple-500" },
-                      { id: "cyan", label: "Cyan", color: "bg-cyan-500" },
-                      { id: "emerald", label: "Emerald", color: "bg-[#10b981]" },
-                      { id: "amber", label: "Amber", color: "bg-[#f59e0b]" },
-                      { id: "dark", label: "Dark", color: "bg-zinc-700" },
-                      { id: "none", label: "None", color: "bg-black border border-white/20" },
-                    ].map((theme) => (
-                      <button
-                        key={theme.id}
-                        type="button"
-                        onClick={() => updateSettings({
-                          islandCustomizer: { ...settings.islandCustomizer, glowColor: theme.id as any }
-                        })}
-                        className={cn(
-                          'py-2 px-1 rounded-xl text-[10px] font-bold flex flex-col items-center gap-1 transition-all border cursor-pointer',
-                          settings.islandCustomizer?.glowColor === theme.id
-                            ? 'bg-foreground text-background border-foreground shadow-sm scale-105'
-                            : 'bg-foreground/3 text-foreground/70 border-foreground/5 hover:bg-foreground/10'
-                        )}
-                      >
-                        <div className={cn('w-3 h-3 rounded-full', theme.color)} />
-                        {theme.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
                 {/* Auto-Shrink Delay */}
                 <div>
                   <label className="text-[10px] font-semibold text-foreground/40 block mb-2">Auto-Shrink Delay</label>

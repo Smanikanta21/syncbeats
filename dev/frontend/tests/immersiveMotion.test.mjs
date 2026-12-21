@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadTypeScript } from './loadTypeScript.mjs';
 
-const { advanceImmersiveMotion: advance, immersivePhase, INITIAL_IMMERSIVE_MOTION: initial } = loadTypeScript('components/fluid/music.ts');
+const { advanceImmersiveMotion: advance, immersivePhase, resolveFluidPalette, INITIAL_IMMERSIVE_MOTION: initial } = loadTypeScript('components/fluid/music.ts');
 const run = (state, seconds, energy, onsets, playing = true, intensity = 0.65) => {
   for (let t = 0; t < seconds; t += 1 / 30) state = advance(state, energy, onsets, playing, 1 / 30, intensity);
   return state;
@@ -51,4 +51,20 @@ test('bad FFT samples and stalled frames cannot produce invalid forces', () => {
 test('devices with different local clocks derive the same flow phase', () => {
   assert.equal(immersivePhase(10_000, 75, 5000), immersivePhase(10_150, -75, 5000));
   assert.equal(immersivePhase(2000, 0, 3000), 0);
+});
+
+test('aggressive palette falls back to profile colors for missing or dark covers', () => {
+  const profile = ['#8b5cf6', '#ec4899'];
+  const [darkA, darkB] = resolveFluidPalette(['#101010', '#301030'], profile);
+  const [missingA, missingB] = resolveFluidPalette(null, profile);
+  assert.deepEqual([darkA, darkB], [missingA, missingB]);
+  assert.ok(Math.max(...darkA) >= 0.72 && Math.max(...darkB) >= 0.72);
+  assert.ok(darkA[2] > darkA[1], 'violet profile fallback keeps hue');
+
+  const [warmA, coolB] = resolveFluidPalette(['#cd9c81', '#8eaec7'], profile);
+  assert.ok(warmA[0] > warmA[2] && coolB[2] > coolB[0], 'bright cover colors stay faithful');
+
+  const [liftedA, liftedB] = resolveFluidPalette(['#140404', '#7a1212'], profile);
+  assert.ok(Math.max(...liftedA) >= 0.72 && Math.max(...liftedB) >= 0.72);
+  assert.ok(liftedA[0] > liftedA[1] && liftedB[0] > liftedB[1], 'dim chromatic cover lifts cleanly');
 });

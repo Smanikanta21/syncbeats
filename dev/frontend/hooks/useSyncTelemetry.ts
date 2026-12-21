@@ -1,5 +1,6 @@
 "use client";
 
+import { sortedMedian } from '../lib/syncClock';
 import { useEffect, useRef } from 'react';
 import type { SyncController } from './useSyncController';
 import type { NetworkQuality } from './useAdaptiveSync';
@@ -244,7 +245,7 @@ export function useSyncTelemetry({
       const rtts = lastBurstRttsRef.current.slice();
       const sortedRtts = [...rtts].sort((a, b) => a - b);
       const rttMedianMs = sortedRtts.length
-        ? sortedRtts[Math.floor(sortedRtts.length / 2)]
+        ? sortedMedian(sortedRtts)
         : 0;
       const q1 = sortedRtts[Math.floor(sortedRtts.length * 0.25)] ?? 0;
       const q3 = sortedRtts[Math.floor(sortedRtts.length * 0.75)] ?? 0;

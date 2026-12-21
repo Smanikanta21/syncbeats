@@ -1,9 +1,12 @@
 import { EventEmitter }  from 'events';
 import { randomUUID } from 'crypto';
 import { PlaybackState } from './PlaybackState';
+import { playbackLeadMs } from './PlaybackTiming';
 import { RoomQueue, trackKey } from './RoomQueue';
 import { ytId as extractYtId } from '../utils/youtube';
-import { Participant, RoomSnapshot, SpatialPosition, ChatMessage, QueueItem, QueueTrackInput, RepeatMode, TrackQueueItem } from '../types';
+import { AudioOutput, Participant, RoomSnapshot, ChatMessage, QueueItem, QueueTrackInput, RepeatMode, TrackQueueItem } from '../types';
+
+const outputTypes: ReadonlySet<unknown> = new Set<AudioOutput['type']>(['builtIn', 'bluetooth', 'wired', 'airPlay', 'other']);
 
 export class Room extends EventEmitter {
   private readonly instanceId = randomUUID();
@@ -12,8 +15,8 @@ export class Room extends EventEmitter {
   private trackUrl:     string | null          = null;
   private hostId:       string | null          = null; // kept for snapshot compat
   private participants: Map<string, Participant> = new Map();
+  private statsUpdatedAt = new Map<string, number>();
   private queue:        RoomQueue              = new RoomQueue();
-  private spatial:      Map<string, SpatialPosition> = new Map();
   private chatHistory:  ChatMessage[]          = [];
   private isPrivate:    boolean                = false;
   private createdAt:    number                 = Date.now();
@@ -21,6 +24,7 @@ export class Room extends EventEmitter {
   private sessionActiveStartEpoch:  number | null = null;
   private lastParticipantLeftEpoch: number | null = null;
   private sessionExpiryTimer:       NodeJS.Timeout | null = null;
+  private emptyPauseTimer: NodeJS.Timeout | null = null;
   private static readonly SESSION_EXPIRY_MS = 60 * 60 * 1000; // 1 hour
 
   private timeline = {
@@ -50,10 +54,6 @@ export class Room extends EventEmitter {
 
   getChatHistory(): ChatMessage[] {
     return [...this.chatHistory];
-  }
-
-  clearChatHistory(): void {
-    this.chatHistory = [];
   }
 
   setParticipantVolume(socketId: string, volume: number): void {
@@ -106,9 +106,11 @@ export class Room extends EventEmitter {
   // ── Playback (no host gate — any participant) ─────────────────────────
 
   private pendingPlay: boolean = false;
+  private waitingForAutoplay: boolean = false;
 
   play(_requesterId: string): void {
-    if (this.timeline.isPlaying || !this.trackUrl) return;
+    this.waitingForAutoplay = false;
+    if (this.timeline.isPlaying || !this.trackUrl || this.participants.size === 0) return;
 
     // If all participants are already ready (same track, resuming from pause),
     // skip the readiness gate entirely and start playback immediately.
@@ -124,7 +126,7 @@ export class Room extends EventEmitter {
     if (this.readyTimeout) clearTimeout(this.readyTimeout);
     this.readyTimeout = setTimeout(() => {
       if (this.pendingPlay && !this.timeline.isPlaying) {
-        console.log(`[Room ${this.roomId}] Play readiness timeout expired (10s) — forcing playback for ready participants`);
+        console.log(`[Room ${this.roomId}] Play readiness timeout expired (10s): waiting=${Array.from(this.participants.values()).filter(p => !p.isReady && !p.isBlocked).length} ready=${Array.from(this.participants.values()).filter(p => p.isReady).length}`);
         this._startPlayback();
       }
     }, 10_000);
@@ -132,14 +134,15 @@ export class Room extends EventEmitter {
   }
 
   private _startPlayback(): void {
-    if (!this.trackUrl) return;
+    if (!this.trackUrl || this.participants.size === 0) return;
     this.playbackInstanceId = randomUUID();
     this.pendingPlay = false;
     if (this.readyTimeout) {
       clearTimeout(this.readyTimeout);
       this.readyTimeout = null;
     }
-    const scheduleDelay = 150; // Reduced from 800ms for snappier play button response
+    const scheduleDelay = this.scheduleLeadMs();
+    console.log(`[Room ${this.roomId}] Scheduled play: lead=${scheduleDelay}ms participants=${this.participants.size}`);
     const atEpoch = Date.now() + scheduleDelay;
 
     this.timeline.startEpoch = atEpoch - this.timeline.pauseOffset * 1000;
@@ -163,9 +166,11 @@ export class Room extends EventEmitter {
       thumbnail: item?.thumbnail || fallbackThumb || null,
     });
     this.emit('stateChanged', this.snapshot());
+    this.maybeEmitAutoplay('prefetch');
   }
 
   pause(requesterId: string, positionMs?: number): void {
+    this.waitingForAutoplay = false;
     if (!this.trackUrl) return;
     const position = positionMs ?? this.computeCurrentPosition();
     if (!Number.isFinite(position)) return;
@@ -187,6 +192,7 @@ export class Room extends EventEmitter {
   // Directly syncs the room state from a client-emitted playback:schedule event
   syncSchedule(trackUrl: string, positionMs: number, _startEpoch: number, senderId?: string, hintTitle?: string, hintArtist?: string, hintThumbnail?: string): void {
     if (!trackUrl || !Number.isFinite(positionMs)) return;
+    this.waitingForAutoplay = false;
     const sameTrack = !!this.trackUrl && trackKey(this.trackUrl) === trackKey(trackUrl);
     let item = this.queue.findByUrl(trackUrl);
     if (!item) {
@@ -227,7 +233,7 @@ export class Room extends EventEmitter {
     this.playbackInstanceId = null;
 
     if (this.timeline.isPlaying) {
-      const scheduleDelay = 150; // Reduced from 500ms for snappier seek response
+      const scheduleDelay = this.scheduleLeadMs();
       const atEpoch = Date.now() + scheduleDelay;
       this.timeline.startEpoch = atEpoch - positionSec * 1000;
       this.playbackInstanceId = randomUUID();
@@ -259,8 +265,15 @@ export class Room extends EventEmitter {
   /** Serialized form for persistence — see RoomQueue.toJSON(). */
   getQueueState(): unknown          { return this.queue.toJSON(); }
   getCurrentItem(): QueueItem | null { return this.queue.current(); }
-  getShuffle(): boolean             { return this.queue.shuffle; }
   getRepeatMode(): RepeatMode       { return this.queue.repeatMode; }
+  getAutoplay(): boolean            { return this.queue.autoplay; }
+  getHostId(): string | null        { return this.hostId; }
+  hasUpcoming(): boolean            { return this.queue.peekNext() !== null; }
+  consumePendingAutoplay(): boolean {
+    const waiting = this.waitingForAutoplay;
+    this.waitingForAutoplay = false;
+    return waiting;
+  }
 
   addTracks(tracks: QueueTrackInput[], addedBy: string, mode: 'end' | 'next' = 'end') {
     const hadTrack = !!this.trackUrl;
@@ -278,6 +291,7 @@ export class Room extends EventEmitter {
 
   /** Make an item current. `autoplay` runs it through the readiness gate; otherwise it just loads. */
   setCurrentItem(id: string, autoplay = true): QueueItem | null {
+    this.waitingForAutoplay = false;
     const item = this.queue.setCurrent(id);
     if (!item) return null;
     this._loadItem(item, autoplay);
@@ -288,7 +302,11 @@ export class Room extends EventEmitter {
     const wasCurrent = this.queue.current()?.id === id;
     if (!this.queue.remove(id)) return false;
 
-    if (!wasCurrent) { this.emitQueueChanged(); return true; }
+    if (!wasCurrent) {
+      this.emitQueueChanged();
+      if (this.timeline.isPlaying) this.maybeEmitAutoplay('prefetch');
+      return true;
+    }
 
     const next = this.queue.current();
     if (next) this._loadItem(next, this.timeline.isPlaying);
@@ -297,6 +315,7 @@ export class Room extends EventEmitter {
   }
 
   clearQueue(upcomingOnly = true): void {
+    this.waitingForAutoplay = false;
     if (!upcomingOnly) { this.queue.clear(); this.resetPlayback(); return; }
     this.queue.clearUpcoming();
     this.emitQueueChanged();
@@ -309,13 +328,32 @@ export class Room extends EventEmitter {
   }
 
   nextTrack(autoplay = true, manual = true): QueueItem | null {
+    this.waitingForAutoplay = false;
     const item = this.queue.next(manual);
-    if (!item) { this.resetPlayback(); return null; }
+    if (!item) {
+      // Keep the finished selection so it can be replayed or sought from the player.
+      const current = this.queue.current();
+      if (!current) { this.resetPlayback(); return null; }
+      this.playbackInstanceId = null;
+      this.state = PlaybackState.PAUSED;
+      this.timeline.pauseOffset = current.durationSec ?? this.computeCurrentPosition() / 1000;
+      this.timeline.startEpoch = null;
+      this.timeline.isPlaying = false;
+      this.pendingPlay = false;
+      if (this.readyTimeout) { clearTimeout(this.readyTimeout); this.readyTimeout = null; }
+      this.emitQueueChanged();
+      if (!manual && this.queue.autoplay && this.queue.repeatMode === 'off') {
+        this.waitingForAutoplay = true;
+        this.maybeEmitAutoplay('ended');
+      }
+      return null;
+    }
     this._loadItem(item, autoplay);
     return item;
   }
 
   prevTrack(autoplay = true): QueueItem | null {
+    this.waitingForAutoplay = false;
     const item = this.queue.prev();
     if (!item) return null;
     this._loadItem(item, autoplay);
@@ -324,6 +362,7 @@ export class Room extends EventEmitter {
 
   /** Instance-aware clients can finish short tracks and repeat-one without a time debounce. */
   handleTrackEnded(trackUrl: string, playbackInstanceId?: string): QueueItem | null {
+    if (!this.timeline.isPlaying) return null;
     if (!this.timeline.isPlaying || !this.playbackInstanceId || !this.trackUrl) return null;
     if (trackKey(trackUrl) !== trackKey(this.trackUrl)) return null;
     if (playbackInstanceId !== undefined) {
@@ -335,6 +374,11 @@ export class Room extends EventEmitter {
       if (duration && this.computeCurrentPosition() < duration * 1000 - 1000) return null;
     }
     this.playbackInstanceId = null; // consume before emitting any successor events
+    if (!this.queue.autoplay) {
+      const duration = this.queue.current()?.durationSec;
+      this.pause('system', duration == null ? undefined : duration * 1000);
+      return null;
+    }
     return this.nextTrack(true, false);
   }
 
@@ -343,9 +387,25 @@ export class Room extends EventEmitter {
     this.emitQueueChanged();
   }
 
+  setAutoplay(on: boolean): void {
+    if (!on) this.waitingForAutoplay = false;
+    this.queue.setAutoplay(on);
+    this.emitQueueChanged();
+    if (on && this.timeline.isPlaying) this.maybeEmitAutoplay('prefetch');
+  }
+
   setRepeatMode(mode: RepeatMode): void {
     this.queue.setRepeat(mode);
     this.emitQueueChanged();
+    if (mode === 'off' && this.timeline.isPlaying) this.maybeEmitAutoplay('prefetch');
+  }
+
+  private maybeEmitAutoplay(trigger: 'prefetch' | 'ended'): void {
+    if (!this.queue.autoplay || this.queue.repeatMode !== 'off') return;
+    if (this.participants.size === 0 || this.queue.peekNext() !== null) return;
+    const seedTrack = this.queue.current();
+    if (!seedTrack) return;
+    this.emit('needAutoplay', { roomId: this.roomId, trigger, seedTrack });
   }
 
   /** Swap a lazy placeholder url for its resolved one (spotify-lazy: → youtube:). */
@@ -377,6 +437,7 @@ export class Room extends EventEmitter {
   }
 
   private resetPlayback(): void {
+    this.waitingForAutoplay = false;
     this.playbackInstanceId = null;
     this.trackUrl = null;
     this.state = PlaybackState.IDLE;
@@ -394,6 +455,7 @@ export class Room extends EventEmitter {
   }
 
   resetRoom(): void {
+    this.waitingForAutoplay = false;
     this.playbackInstanceId = null;
     this.chatHistory = [];
     this.queue.clear();
@@ -423,6 +485,7 @@ export class Room extends EventEmitter {
     p.isReady = ready;
     if (ready) {
       p.isBlocked = false;
+      p.isMuted = false;
     }
     this.emit('stateChanged', this.snapshot());
 
@@ -443,28 +506,63 @@ export class Room extends EventEmitter {
     }
   }
 
-  setParticipantBlocked(socketId: string, blocked: boolean): void {
+  setParticipantBlocked(socketId: string, blocked: boolean, muted = false): void {
     const p = this.participants.get(socketId);
-    if (!p) return;
+    if (!p || typeof blocked !== "boolean" || !!p.isBlocked === blocked) return;
     p.isBlocked = blocked;
+    p.isMuted = blocked ? muted : false;
+    this.emit('stateChanged', this.snapshot());
+    if (blocked && this.pendingPlay && this.allReady()) {
+      if (this.readyTimeout) {
+        clearTimeout(this.readyTimeout);
+        this.readyTimeout = null;
+      }
+      this.emit('allReady');
+      this._startPlayback();
+    }
+  }
+
+  updateParticipantDevice(socketId: string, deviceName?: unknown, deviceType?: unknown, outputs?: unknown): void {
+    const p = this.participants.get(socketId);
+    if (!p) return;
+    const name = typeof deviceName === 'string' ? deviceName.trim().slice(0, 120) : p.outputDeviceName;
+    const type = typeof deviceType === 'string' ? deviceType.trim().slice(0, 32) : p.outputDeviceType;
+    let audioOutputs = p.audioOutputs;
+    if (Array.isArray(outputs)) {
+      audioOutputs = outputs.slice(0, 16).flatMap((output): AudioOutput[] => {
+        if (!output || typeof output.name !== 'string' || !outputTypes.has(output.type) ||
+            typeof output.selected !== 'boolean') return [];
+        const name = output.name.trim().slice(0, 120);
+        if (!name) return [];
+        const result: AudioOutput = { name, type: output.type, selected: output.selected };
+        if (typeof output.id === 'string' && /^[0-9a-f-]{36}$/i.test(output.id) &&
+            typeof output.volume === 'number' && Number.isFinite(output.volume)) {
+          result.id = output.id;
+          result.volume = Math.round(Math.min(100, Math.max(0, output.volume)));
+        }
+        return [result];
+      });
+    }
+    if (name === p.outputDeviceName && type === p.outputDeviceType &&
+        JSON.stringify(audioOutputs) === JSON.stringify(p.audioOutputs)) return;
+    p.outputDeviceName = name;
+    p.outputDeviceType = type;
+    p.audioOutputs = audioOutputs;
     this.emit('stateChanged', this.snapshot());
   }
 
-  updateParticipantDevice(socketId: string, deviceName?: string, deviceType?: string): void {
-    const p = this.participants.get(socketId);
-    if (!p) return;
-    if (deviceName !== undefined) p.outputDeviceName = deviceName;
-    if (deviceType !== undefined) p.outputDeviceType = deviceType;
-    this.emit('stateChanged', this.snapshot());
+  hasControllableAudioOutput(socketId: string, outputId: string): boolean {
+    return this.participants.get(socketId)?.audioOutputs?.some(output => output.id === outputId) ?? false;
   }
 
-  updateParticipantStats(socketId: string, latency: number, jitter: number): void {
+  updateParticipantStats(socketId: string, latency: number, jitter: number): boolean {
     const p = this.participants.get(socketId);
-    if (!p) return;
+    if (!p) return false;
+    if (!Number.isFinite(latency) || latency < 0 || latency > 5000 || !Number.isFinite(jitter) || jitter < 0 || jitter > 1000) return false;
+    this.statsUpdatedAt.set(socketId, Date.now());
     p.latency = latency;
     p.jitter = jitter;
-    // Note: We deliberately do NOT emit stateChanged here because it would cause 
-    // too many snapshot broadcasts. The SocketHandler will broadcast a lightweight event instead.
+    return true;
   }
 
   allReady(): boolean {
@@ -472,15 +570,23 @@ export class Room extends EventEmitter {
     return Array.from(this.participants.values()).every(p => p.isReady || p.isBlocked);
   }
 
+  private scheduleLeadMs(): number {
+    const cutoff = Date.now() - 90_000;
+    return playbackLeadMs(Array.from(this.participants.values()).filter(p =>
+      !p.isBlocked && (this.statsUpdatedAt.get(p.socketId) ?? 0) >= cutoff));
+  }
+
   // ── Participants ──────────────────────────────────────────────────────
 
   // ── Participants ──────────────────────────────────────────────────────
 
   addParticipant(p: Participant): void {
+    if (this.emptyPauseTimer) { clearTimeout(this.emptyPauseTimer); this.emptyPauseTimer = null; }
     const wasEmpty = this.participants.size === 0;
 
     p.isReady = false;
     p.isBlocked = false;
+    p.isMuted = false;
     p.volume = this.clampVolume(p.volume ?? 100);
     this.participants.set(p.socketId, p);
 
@@ -512,24 +618,28 @@ export class Room extends EventEmitter {
   }
 
   removeParticipant(socketId: string): void {
+    this.statsUpdatedAt.delete(socketId);
     this.participants.delete(socketId);
 
     // If room is now empty (0 participants remaining):
     if (this.participants.size === 0) {
+      this.pendingPlay = false;
+      if (this.readyTimeout) { clearTimeout(this.readyTimeout); this.readyTimeout = null; }
+      if (this.emptyPauseTimer) clearTimeout(this.emptyPauseTimer);
+      // Let transient socket reconnects keep their timeline. A truly empty room
+      // settles to a paused, durable position instead of advancing indefinitely.
+      this.emptyPauseTimer = setTimeout(() => {
+        this.emptyPauseTimer = null;
+        if (this.participants.size === 0 && this.timeline.isPlaying) this.pause('__empty__');
+      }, 3000);
+      this.emptyPauseTimer.unref();
       const now = Date.now();
       if (this.sessionActiveStartEpoch !== null) {
         this.accumulatedSessionTimeMs += Math.max(0, now - this.sessionActiveStartEpoch);
         this.sessionActiveStartEpoch = null;
       }
       this.lastParticipantLeftEpoch = now;
-      this.pendingPlay = false;
-      if (this.readyTimeout) {
-        clearTimeout(this.readyTimeout);
-        this.readyTimeout = null;
-      }
-      if (this.timeline.isPlaying) {
-        this.pause(socketId);
-      } else {
+      if (!this.timeline.isPlaying) {
         this.state = PlaybackState.PAUSED;
         this.emit('stateChanged', this.snapshot());
       }
@@ -581,15 +691,8 @@ export class Room extends EventEmitter {
     if (!this.timeline.isPlaying || this.timeline.startEpoch === null) {
       return this.timeline.pauseOffset * 1000;
     }
-    return Math.max(0, Date.now() - this.timeline.startEpoch);
-  }
-
-  setSpatialPosition(deviceId: string, position: SpatialPosition): void {
-    this.spatial.set(deviceId, position);
-  }
-
-  removeSpatialPosition(deviceId: string): void {
-    this.spatial.delete(deviceId);
+    // During the lead window a resume or seek holds its requested position.
+    return Math.max(this.timeline.pauseOffset * 1000, Date.now() - this.timeline.startEpoch);
   }
 
   snapshot(): RoomSnapshot {
@@ -610,7 +713,7 @@ export class Room extends EventEmitter {
       sessionDurationMs:      sessionDurationMs,
       accumulatedSessionTime: Math.floor(sessionDurationMs / 1000),
       participants:           Array.from(this.participants.values()),
-      spatial:                Array.from(this.spatial.entries()).map(([deviceId, position]) => ({ deviceId, position })),
+      spatial:                [], // Keep the snapshot field for clients while spatial audio is disabled.
       startEpoch:             this.timeline.startEpoch,
       pauseOffset:            this.timeline.pauseOffset,
       isPlaying:              this.timeline.isPlaying,
@@ -621,6 +724,7 @@ export class Room extends EventEmitter {
       queueVersion:           this.queue.version,
       shuffle:                this.queue.shuffle,
       repeatMode:             this.queue.repeatMode,
+      autoplay:               this.queue.autoplay,
     };
   }
 

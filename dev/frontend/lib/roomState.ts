@@ -8,6 +8,7 @@ export interface QueueUpdate {
   nextTrack?: TrackQueueItem | null;
   shuffle?: boolean;
   repeatMode?: RoomSnapshot['repeatMode'];
+  autoplay?: boolean;
 }
 
 export function normalizeRoomSnapshot(raw: unknown, roomId: string): RoomSnapshot | null {
@@ -38,6 +39,7 @@ export function applyQueueUpdate(current: RoomSnapshot | null, update: QueueUpda
     nextTrack: update.nextTrack === undefined ? current.nextTrack : update.nextTrack,
     shuffle: update.shuffle ?? current.shuffle,
     repeatMode: update.repeatMode ?? current.repeatMode,
+    autoplay: update.autoplay ?? current.autoplay,
   };
 }
 

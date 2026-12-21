@@ -1,9 +1,7 @@
 import { trackDuration } from '../utils/trackDuration';
 // handlers/RoomRoutes.ts — /rooms REST endpoints (auth-protected)
 
-import express, { Router, Request, Response, NextFunction } from 'express';
-import fs              from 'fs';
-import path            from 'path';
+import { Router, Request, Response, NextFunction } from 'express';
 import { RoomManager }    from '../core/RoomManager';
 import { RoomQueue }      from '../core/RoomQueue';
 import { RoomRepository, RoomRow } from '../db/RoomRepository';
@@ -13,9 +11,10 @@ import prisma             from '../db/prisma';
 import { matchToYouTubeFallback } from './MusicBridgeRoutes';
 import { YT_ID_RE, ytId } from '../utils/youtube';
 import { Server } from 'socket.io';
-import ytSearch from 'yt-search';
-import { streamYoutubeAudio, resolveYoutubeAudioDirectUrl, findYtDlpPath } from './SearchRoutes';
-import { searchLimiter, enqueueLimiter, ytProxyLimiter } from '../middleware/rateLimiter';
+import { searchVideos } from '../services/videoSearch';
+import { resolveYoutubeAudioSource } from './SearchRoutes';
+import { audioSourceHandler } from '../utils/audioResolve';
+import { searchLimiter, enqueueLimiter, audioResolveLimiter } from '../middleware/rateLimiter';
 
 import { QueueTrackInput } from '../types';
 import { fail, sendError, roomCodeError, roomCodeLookupError } from '../utils/errorHandler';
@@ -61,24 +60,30 @@ const users = new UserRepository();
  * run before auth, which would turn these endpoints into an unauthenticated
  * "does this room code exist?" oracle over a 900k-wide keyspace.
  */
-async function loadRoom(req: Request, res: Response, next: NextFunction): Promise<void> {
+const loadRoom = (req: Request, res: Response, next: NextFunction) => checkRoom(req, res, next, true);
+// Metadata lookups still validate the room, but never deserialize the queue.
+const checkRoomStatus = (req: Request, res: Response, next: NextFunction) => checkRoom(req, res, next, false);
+
+async function checkRoom(req: Request, res: Response, next: NextFunction, hydrate: boolean): Promise<void> {
   const roomId = req.params['roomId'] as string;
 
   const bad = roomCodeLookupError(roomId);
   if (bad) { fail(res, 400, bad); return; }
 
   try {
-    const row = await repo.findById(roomId);
+    const start = performance.now();
+    const row = hydrate ? await repo.findById(roomId) : await repo.findStatus(roomId);
+    res.append('Server-Timing', `room;dur=${(performance.now() - start).toFixed(2)}`);
 
     if (!row) {
       fail(res, 404, `No room found with code ${roomId}. Check the code and try again.`);
       return;
     }
-    if (row.ended_at) {
+    if ('endedAt' in row ? row.endedAt : row.ended_at) {
       fail(res, 410, `Room ${roomId} has already ended. Ask the host to start a new one.`);
       return;
     }
-    req.room = row;
+    if ('ended_at' in row) req.room = row;
     next();
   } catch (err) {
     sendError(res, err, "We couldn't look up that room right now. Please try again.");
@@ -124,10 +129,10 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
   const lazyResolutions = new WeakMap<ReturnType<typeof liveRoom>, Map<string, Promise<string | null>>>();
 
   // GET /rooms/:roomId/youtube-search — auth required, rate limited
-  router.get('/:roomId/youtube-search', requireAuth, searchLimiter, loadRoom, async (req: Request, res: Response) => {
+  router.get('/:roomId/youtube-search', requireAuth, searchLimiter, checkRoomStatus, async (req: Request, res: Response) => {
     try {
       const { q } = req.query;
-      if (!q || typeof q !== 'string') {
+      if (typeof q !== 'string' || !q.trim()) {
         fail(res, 400, 'Enter something to search for.');
         return;
       }
@@ -136,8 +141,9 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
         return;
       }
 
-      const r = await ytSearch(q);
-      const videos = r.videos.slice(0, 10);
+      const start = performance.now();
+      const videos = await searchVideos(q.trim());
+      res.append('Server-Timing', `provider;dur=${(performance.now() - start).toFixed(2)}`);
 
       const results = videos.map((v: any) => ({
         url: v.url,
@@ -189,7 +195,7 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
   router.get('/youtube/suggest', requireAuth, searchLimiter, async (req: Request, res: Response) => {
     try {
       const { q } = req.query;
-      if (!q || typeof q !== 'string') {
+      if (typeof q !== 'string' || !q.trim()) {
         fail(res, 400, 'Enter something to search for.');
         return;
       }
@@ -197,7 +203,9 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
         fail(res, 400, 'That search is too long — keep it under 200 characters.');
         return;
       }
-      const response = await fetch(`http://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=${encodeURIComponent(q)}`);
+      const response = await fetch(`https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=${encodeURIComponent(q)}`, {
+        signal: AbortSignal.timeout(3000),
+      });
       const data = await response.json() as any;
       res.json(data[1] || []);
     } catch (err) {
@@ -472,8 +480,8 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
   // POST /rooms/:roomId/enqueue-youtube
   router.post('/:roomId/enqueue-youtube', requireAuth, enqueueLimiter, loadRoom, async (req: Request, res: Response): Promise<void> => {
     try {
-      const { youtubeUrl, title: customTitle, durationSec: suppliedDuration, artist: suppliedArtist, thumbnail: suppliedThumbnail, metadataSource } = req.body as {
-        youtubeUrl?: string; title?: string; durationSec?: unknown; artist?: string; thumbnail?: string; metadataSource?: 'library';
+      const { youtubeUrl, title: customTitle, durationSec: suppliedDuration, artist: suppliedArtist, thumbnail: suppliedThumbnail, metadataSource, mode } = req.body as {
+        youtubeUrl?: string; title?: string; durationSec?: unknown; artist?: string; thumbnail?: string; metadataSource?: 'library'; mode?: 'end' | 'next';
       };
       const durationSec = trackDuration(suppliedDuration);
 
@@ -533,6 +541,7 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
       }
 
       const room = liveRoom(roomManager, req);
+      const insertMode = mode === 'next' ? 'next' : 'end';
       const { added, first } = room.addTracks([{
         trackUrl:  withMeta(`youtube:${videoId}`, cover || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`),
         title:     cleanTitle,
@@ -541,7 +550,7 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
         thumbnail: cover,
         metadataSource,
         fileName:  `youtube_${videoId}.yt`,
-      }], req.user!.sub);
+      }], req.user!.sub, insertMode);
 
       // `first` is the existing item when this is a duplicate, so the client's
       // follow-up "play now" jump still lands on the right track.
@@ -578,7 +587,7 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
   router.post('/:roomId/enqueue-playlist', requireAuth, enqueueLimiter, loadRoom, async (req: Request, res: Response): Promise<void> => {
     const roomId = req.params['roomId'] as string;
     try {
-      const { playlistId, tracks: clientTracks } = req.body as { playlistId?: string; tracks?: any[] };
+      const { playlistId, tracks: clientTracks, mode } = req.body as { playlistId?: string; tracks?: any[]; mode?: 'end' | 'next' };
       if (!playlistId && !Array.isArray(clientTracks)) {
         fail(res, 400, 'Choose a playlist to add.');
         return;
@@ -624,7 +633,8 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
       });
 
       const room = liveRoom(roomManager, req);
-      const { added, skipped, first } = room.addTracks(inputs, req.user!.sub);
+      const insertMode = mode === 'next' ? 'next' : 'end';
+      const { added, skipped, first } = room.addTracks(inputs, req.user!.sub, insertMode);
 
       // The client jumps to `first` right after this returns, so it has to be playable.
       // Only pay for the lookup when it's still a placeholder (a re-play of an already
@@ -770,115 +780,15 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
     res.json({ ok: true, message: 'Room has been reset successfully.' });
   });
 
-  // POST /rooms/:roomId/seed?videoId=xxx — a client that already has the audio
-  // donates it to this node's cache, so everyone else gets a cache HIT from
-  // yt-proxy without touching the internet. The offline-LAN case: the edge node
-  // was never online for this track, but somebody's phone downloaded it earlier.
-  router.post(
-    '/:roomId/seed',
+  // Browsers request ?format=json and fetch the returned CDN URL themselves.
+  // Native clients and the old yt-proxy URL receive a CDN redirect.
+  router.get(
+    ['/:roomId/yt-resolve', '/:roomId/yt-proxy'],
     optionalAuth,
-    ytProxyLimiter,
-    loadRoom,
-    express.raw({ type: ['audio/mp4', 'audio/mpeg', 'application/octet-stream'], limit: '60mb' }),
-    (req: Request, res: Response) => {
-      const videoId = req.query['videoId'];
-      if (typeof videoId !== 'string' || !YOUTUBE_ID_RE.test(videoId)) {
-        fail(res, 400, "That doesn't look like a YouTube video ID.");
-        return;
-      }
-      const body = req.body;
-      if (!Buffer.isBuffer(body) || body.length === 0) {
-        fail(res, 400, 'Seed request had no audio body.');
-        return;
-      }
-
-      // Same cache location streamYoutubeAudio reads from.
-      const tmpDir = path.resolve(process.cwd(), 'tmp');
-      const target = path.resolve(tmpDir, `${videoId}.m4a`);
-      fs.mkdirSync(tmpDir, { recursive: true });
-
-      if (fs.existsSync(target)) {
-        res.status(204).end();   // already have it — don't make the peer re-upload
-        return;
-      }
-
-      // Write to a scratch name then rename. The cache-HIT check in
-      // streamYoutubeAudio is a bare existsSync, so a partially-written file
-      // would be served as if it were complete — rename is atomic, so readers
-      // only ever see the finished thing.
-      const scratch = `${target}.${process.pid}.${Date.now()}.part`;
-      try {
-        fs.writeFileSync(scratch, body);
-        fs.renameSync(scratch, target);
-      } catch (err) {
-        try { fs.unlinkSync(scratch); } catch { /* scratch may not exist */ }
-        sendError(res, err, "We couldn't save that track to the local cache.", 500);
-        return;
-      }
-
-      console.log(`[Seed] Cached ${videoId}.m4a (${body.length} bytes) from a peer`);
-      res.status(201).json({ ok: true, videoId, bytes: body.length });
-    }
+    audioResolveLimiter,
+    checkRoomStatus,
+    audioSourceHandler(resolveYoutubeAudioSource),
   );
-
-  // GET /rooms/:roomId/yt-resolve — hands the native app a direct CDN URL instead of
-  // proxying bytes. yt-dlp resolution is unmetered (no RapidAPI quota), the server never
-  // touches or stores the audio, and the device pulls straight from the CDN.
-  // Used by the app's download feature; web clients still use yt-proxy.
-  router.get('/:roomId/yt-resolve', optionalAuth, ytProxyLimiter, loadRoom, async (req: Request, res: Response) => {
-    const { videoId } = req.query;
-    if (!videoId || typeof videoId !== 'string') {
-      fail(res, 400, 'Missing the YouTube video ID.');
-      return;
-    }
-
-    const cleanId = videoId.replace(/^(?:youtube:)?/, '');
-    if (!YOUTUBE_ID_RE.test(cleanId)) {
-      fail(res, 400, "That doesn't look like a YouTube video ID.");
-      return;
-    }
-
-    try {
-      const url = await resolveYoutubeAudioDirectUrl(cleanId, findYtDlpPath());
-      if (!url) {
-        fail(res, 502, "We couldn't get that song. It may be age-restricted or unavailable.");
-        return;
-      }
-      // 302, not a proxy: URLSession/OkHttp follow it and stream from the CDN directly.
-      res.redirect(302, url);
-    } catch (err) {
-      sendError(res, err, "We couldn't get that song. It may be age-restricted or unavailable.", 502);
-    }
-  });
-
-  // GET /rooms/:roomId/yt-proxy — CRITICAL: optionalAuth (supports ?token= query or guest streaming) + rate limited + videoId validation
-  router.get('/:roomId/yt-proxy', optionalAuth, ytProxyLimiter, loadRoom, async (req: Request, res: Response) => {
-    try {
-      const { videoId } = req.query;
-      if (!videoId || typeof videoId !== 'string') {
-        fail(res, 400, 'Missing the YouTube video ID.');
-        return;
-      }
-
-      // Strict format check — prevents path traversal and shell injection
-      const cleanId = videoId.replace(/^(?:youtube:)?/, '');
-      if (!YOUTUBE_ID_RE.test(cleanId)) {
-        fail(res, 400, "That doesn't look like a YouTube video ID.");
-        return;
-      }
-
-      console.log(`[Proxy] Live memory streaming audio for YouTube video: ${cleanId}`);
-      await streamYoutubeAudio(cleanId, req, res);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Truncated YouTube ID')) {
-        console.warn(`[Proxy] Suppressed truncated ID request: ${req.query['videoId']}`);
-        if (!res.headersSent) fail(res, 400, "That YouTube link looks incomplete. Try adding the song again.");
-        return;
-      }
-      sendError(res, err, "We couldn't stream that song. It may be age-restricted or unavailable — try another.", 502);
-    }
-  });
 
   return router;
 }

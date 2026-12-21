@@ -57,6 +57,12 @@ export function startNativeGoogle(flow: NativeGoogleRequest) {
 export function isNativeGoogleReturn(fragment: string): boolean {
   return (new URLSearchParams(fragment.replace(/^#/, '')).get('state') || '').startsWith(nativeGoogleStatePrefix);
 }
+export const redirectNativeGoogleReturn = `(() => {
+  if (location.pathname !== '/auth/native' &&
+      new URLSearchParams(location.hash.slice(1)).get('state')?.startsWith('${nativeGoogleStatePrefix}')) {
+    location.replace('/auth/native' + location.hash);
+  }
+})();`;
 export function nativeGooglePending(fragment: string, serialized: string | null, now = Date.now()): { flow: NativeGoogleRequest; credential: string } {
   const params = new URLSearchParams(fragment.replace(/^#/, ''));
   const pending: Pending | null = serialized ? JSON.parse(serialized) : null;
@@ -82,7 +88,7 @@ export function nativeGoogleReturnLink(values: Record<string, string | string[] 
   return `${scheme}://google/callback?` + new URLSearchParams({ state: values.state,
     ...(values.code ? { code: values.code } : { error: 'sign_in_failed' }) }).toString();
 }
-export async function finishNativeGoogle() {
+export async function finishNativeGoogle(): Promise<void> {
   const fragment = window.location.hash;
   // Remove the Google credential before any network request or other auth handler runs.
   window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -101,7 +107,6 @@ export async function finishNativeGoogle() {
       method: 'POST', body: JSON.stringify({ credential, codeChallenge: flow.challenge, nonce: flow.nonce }),
     });
     if (result.version !== 1) throw new Error('Update the SyncBeats sign-in server.');
-    // Keep an explicit Open app link available if automatic app navigation is blocked.
     nativeGoogleCallback(state, result.code, client);
     window.location.replace('/auth/native/return?' + new URLSearchParams({ state, code: result.code, client }));
   } catch {

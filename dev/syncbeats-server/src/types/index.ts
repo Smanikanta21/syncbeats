@@ -2,6 +2,14 @@
 
 import { PlaybackState } from '../core/PlaybackState';
 
+export interface AudioOutput {
+  id?: string;
+  name: string;
+  type: 'builtIn' | 'bluetooth' | 'wired' | 'airPlay' | 'other';
+  selected: boolean;
+  volume?: number;
+}
+
 export interface Participant {
   socketId:    string;
   displayName: string;
@@ -9,11 +17,13 @@ export interface Participant {
   isReady:     boolean;
   volume:      number;
   isBlocked?:  boolean;
+  isMuted?:    boolean;
   userId?:     string;
   deviceId?:   string;
   deviceName?: string;
   outputDeviceName?: string;
   outputDeviceType?: string;
+  audioOutputs?: AudioOutput[];
   latency?:    number;
   jitter?:     number;
 }
@@ -80,6 +90,7 @@ export interface RoomSnapshot {
   nextTrack?:             TrackQueueItem | null;
   shuffle:                boolean;
   repeatMode:             RepeatMode;
+  autoplay:               boolean;
 }
 
 export interface SpatialPosition {
@@ -93,7 +104,7 @@ export interface DeviceSpatialState {
   position: SpatialPosition;
 }
 
-export interface JoinPayload  { roomId: string; displayName: string; userId?: string; deviceId?: string; deviceName?: string; isReady?: boolean; }
+export interface JoinPayload  { roomId: string; displayName: string; userId?: string; deviceId?: string; deviceName?: string; deviceType?: string; isReady?: boolean; }
 export interface LeavePayload { roomId: string; }
 export interface SeekPayload  { roomId: string; position: number; }
 export interface SetParticipantVolumePayload { roomId: string; targetSocketId?: string; volume: number; }

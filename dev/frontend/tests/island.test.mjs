@@ -4,9 +4,9 @@ import { loadTypeScript } from './loadTypeScript.mjs';
 
 const { INITIAL_ISLAND, islandReducer: reduce, islandView: view } = loadTypeScript('components/dynamic-island/state.ts');
 const { usableBounds, dockPosition, expandedPosition, nearestDock, isPositionDrag } = loadTypeScript('components/dynamic-island/geometry.ts');
-const { expandedPanelSize, showBackgroundProgress, ISLAND_HEADER_HEIGHT } = loadTypeScript('components/dynamic-island/layout.ts');
+const { expandedPanelSize, showBackgroundProgress } = loadTypeScript('components/dynamic-island/layout.ts');
 
-test('expanded panels include a fixed header and cap long content to usable phone, keyboard and desktop bounds', () => {
+test('expanded panels cap long content to usable phone, keyboard and desktop bounds', () => {
   for (const bounds of [
     usableBounds({ x: 0, y: 0, width: 320, height: 568 }, { top: 24, right: 0, bottom: 34, left: 0 }),
     usableBounds({ x: 0, y: 0, width: 844, height: 390 }, { top: 0, right: 44, bottom: 21, left: 44 }),
@@ -17,8 +17,7 @@ test('expanded panels include a fixed header and cap long content to usable phon
       const size = expandedPanelSize(bounds, tab, 1400);
       assert.ok(size.width <= bounds.width);
       assert.ok(size.height <= bounds.height);
-      assert.equal(size.headerHeight, ISLAND_HEADER_HEIGHT);
-      assert.ok(size.height > size.headerHeight, 'the scroll body retains usable space');
+      assert.ok(size.height > 0, 'the scroll body retains usable space');
       const collapsed = { width: 120, height: 36 };
       const anchor = dockPosition({ edge: 'right', offset: 0.9 }, collapsed, bounds);
       const position = expandedPosition(anchor, collapsed, size, bounds);
@@ -27,12 +26,12 @@ test('expanded panels include a fixed header and cap long content to usable phon
   }
 });
 
-test('expanded height accounts for natural body height rather than clipping it behind the header', () => {
+test('expanded height uses natural body height without space for a redundant header', () => {
   const bounds = { x: 0, y: 0, width: 900, height: 900 };
-  assert.equal(expandedPanelSize(bounds, 'player', 200).height, 200 + ISLAND_HEADER_HEIGHT);
+  assert.equal(expandedPanelSize(bounds, 'player', 200).height, 200);
   assert.equal(expandedPanelSize(bounds, 'player', 900).height, 420);
   assert.equal(expandedPanelSize(bounds, 'search', 900).height, 620);
-  assert.equal(expandedPanelSize(bounds, 'search', NaN).height, ISLAND_HEADER_HEIGHT);
+  assert.equal(expandedPanelSize(bounds, 'search', NaN).height, 1);
 });
 
 test('background progress yields to foreground transfer, import, expanded panels and gestures', () => {
@@ -45,6 +44,17 @@ test('background progress yields to foreground transfer, import, expanded panels
 });
 const activity = { id: 'download-a', status: 'active', label: 'Downloading', progress: null };
 const context = (value, playing = false) => ({ type: 'context', playing, requests: false, activity: value });
+
+test('extended playback, previews and transfers expand directly and late hover cleanup never closes them', () => {
+  for (const event of [context(null, true), { type: 'preview' }, context(activity)]) {
+    let state = reduce(INITIAL_ISLAND, event);
+    assert.equal(view(state), 'extended');
+    state = reduce(state, { type: 'open' });
+    assert.equal(view(state), 'expanded');
+    state = reduce(state, { type: 'end-preview' });
+    assert.equal(view(state), 'expanded');
+  }
+});
 
 test('enqueue closes search and holds confirmation until the owned dismissal', () => {
   let state = reduce(INITIAL_ISLAND, { type: 'open' });

@@ -1,3 +1,4 @@
+import { accountMutationEvents } from '../utils/accountChanges';
 import { Router } from 'express';
 import { google } from 'googleapis';
 import prisma from '../db/prisma';
@@ -5,6 +6,10 @@ import { requireAuth } from '../auth/authMiddleware';
 
 export function createYoutubeRoutes(): Router {
   const router = Router();
+  router.use(accountMutationEvents(['playlists', 'profile'], {
+    matches: req => ['/import', '/playlistItems', '/disconnect'].includes(req.path),
+    playlistId: req => typeof req.body?.playlistId === 'string' ? req.body.playlistId : undefined,
+  }));
 
   const oauth2Client = new google.auth.OAuth2(
     process.env.GOOGLE_CLIENT_ID,

@@ -286,3 +286,11 @@ test('crossfade restarts at the current room position after the fade, without le
   assert.equal(sync.getLastDrift().tier, 'synced');
   assert.equal(calls.start.length, 1);
 });
+
+test('future seek holds the requested position until atEpoch', () => {
+  const { sync, snapshot } = fixture();
+  sync.reconcile({ ...snapshot, startEpoch: 15800, pauseOffset: 5 });
+  assert.equal(sync.getExpectedPosition(), 5);
+  sync.getServerNow = () => 21000;
+  assert.equal(sync.getExpectedPosition(), 5.2);
+});

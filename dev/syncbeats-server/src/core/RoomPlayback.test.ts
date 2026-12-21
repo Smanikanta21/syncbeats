@@ -3,6 +3,7 @@ import assert from 'assert';
 import { Room } from './Room';
 import { PlaybackState } from './PlaybackState';
 import { RoomQueue, trackKey } from './RoomQueue';
+import { playbackLeadMs } from './PlaybackTiming';
 
 function roomWithTracks() {
   const room = new Room('123456');
@@ -16,6 +17,26 @@ function ready(room: Room) {
 }
 
 export function testPlayback(): void {
+  assert.equal(playbackLeadMs([]), 800);
+  assert.equal(playbackLeadMs([{ latency: 315, jitter: 45 }]), 800);
+  assert.equal(playbackLeadMs([{ latency: 1100, jitter: 100 }]), 1500);
+  assert.equal(playbackLeadMs([{ latency: 4500, jitter: 500 }]), 2500);
+  assert.equal(playbackLeadMs([{ latency: NaN, jitter: Infinity }]), 800);
+  const timingRoom = roomWithTracks();
+  ready(timingRoom);
+  timingRoom.updateParticipantStats('a', 1100, 100);
+  timingRoom.play('a');
+  const playEpoch = timingRoom.snapshot().startEpoch!;
+  assert.ok(playEpoch - Date.now() >= 1490);
+  timingRoom.seek('a', 1000);
+  assert.ok(timingRoom.snapshot().startEpoch! + 1000 - Date.now() >= 1490);
+  assert.equal(timingRoom.snapshot().position, 1000);
+  timingRoom.pause('a');
+  assert.equal(timingRoom.snapshot().pauseOffset, 1);
+  timingRoom.play('a');
+  assert.equal(timingRoom.computeCurrentPosition(), 1000);
+  assert.equal(timingRoom.updateParticipantStats('unknown', 10, 5), false);
+  assert.equal(timingRoom.updateParticipantStats('a', -1, 5), false);
   assert.equal(trackDuration(218.25), 218.25);
   for (const value of [undefined, null, '218', NaN, Infinity, -1, 0, 86401]) assert.equal(trackDuration(value), undefined);
 
@@ -29,6 +50,7 @@ export function testPlayback(): void {
   ready(room);
   assert.equal(schedules.length, 1);
   const first = room.snapshot();
+  assert.deepStrictEqual(first.spatial, [], 'clients expect a spatial array while spatial audio is disabled');
   room.addTracks([{ trackUrl: 'youtube:ddddddddddd', title: 'Fourth' }], 'b');
   room.moveInQueue(room.getQueue()[3].id, 2);
   assert.equal(schedules.length, 1, 'editing upcoming tracks must not reschedule playback');
@@ -65,8 +87,8 @@ export function testPlayback(): void {
   ready(room);
   const last = room.snapshot();
   room.handleTrackEnded(last.trackUrl!, last.playbackInstanceId!);
-  assert.equal(room.snapshot().state, PlaybackState.IDLE);
-  assert.equal(room.snapshot().trackUrl, null);
+  assert.equal(room.snapshot().state, PlaybackState.PAUSED);
+  assert.equal(room.snapshot().trackUrl, last.trackUrl, 'completion keeps the selected song available for replay');
   assert.equal(room.getQueue().length, 4, 'completion retains queue/history');
   const restored = new Room('123456');
   restored.initializeFromDatabase({ hostId: 'host', trackUrl: null, playbackState: 'IDLE', positionMs: 0, queue: room.getQueueState() });
@@ -119,5 +141,44 @@ export function testPlayback(): void {
   const metadataCopy = RoomQueue.fromJSON(structuredClone(metadataRoom.getQueueState()));
   assert.equal(metadataCopy.current()?.title, currentMetadata.title, 'canonical title survives queue persistence');
   assert.equal(metadataCopy.current()?.thumbnail, currentMetadata.thumbnail);
-  console.log('Room playback: recovery, readiness, completion, repeat, shuffle and metadata checks passed');
+  const exhausted = new Room('123457');
+  exhausted.initializeFromDatabase({ hostId: 'host', trackUrl: null, playbackState: 'IDLE', positionMs: 0 });
+  exhausted.addParticipant({ socketId: 'a', displayName: 'a', joinedAt: Date.now(), isReady: false, volume: 100 });
+  exhausted.addTracks([{ trackUrl: 'https://youtu.be/finished001', title: 'Finished', durationSec: 8 }], 'a');
+  exhausted.setCurrentItem(exhausted.getQueue()[0].id, false);
+  exhausted.setParticipantReady('a', true); exhausted.play('a');
+  const finishedID = exhausted.snapshot().playbackInstanceId!;
+  exhausted.handleTrackEnded(exhausted.snapshot().trackUrl!, finishedID);
+  assert.equal(exhausted.snapshot().isPlaying, false);
+  assert.equal(exhausted.snapshot().trackUrl, 'https://youtu.be/finished001', 'finished selection remains seekable');
+  assert.equal(exhausted.snapshot().position, 8000);
+  exhausted.seek('a', 3500); exhausted.play('a');
+  assert.equal(exhausted.snapshot().isPlaying, true, 'finished song resumes from a slider seek');
+  assert.equal(exhausted.snapshot().pauseOffset, 3.5);
+  assert.notEqual(exhausted.snapshot().playbackInstanceId, finishedID);
+  const slow = roomWithTracks();
+  ready(slow);
+  const assertLead = (expected: number, command: () => void) => {
+    const before = Date.now();
+    command();
+    const snapshot = slow.snapshot();
+    const scheduled = snapshot.startEpoch! + (snapshot.pauseOffset ?? 0) * 1000;
+    assert.ok(scheduled >= before + expected && scheduled <= Date.now() + expected);
+  };
+  assert.equal(slow.updateParticipantStats('stranger', 2000, 500), false);
+  assertLead(800, () => slow.play('a'));
+  slow.pause('a');
+  assert.equal(slow.updateParticipantStats('b', 900, 15), true);
+  assertLead(1130, () => slow.play('a'));
+  assertLead(1130, () => slow.seek('a', 4000));
+  assert.equal(slow.updateParticipantStats('b', Infinity, 0), false);
+  assert.equal(slow.updateParticipantStats('b', -1, 0), false);
+  assert.equal(slow.updateParticipantStats('b', 10_000, 10_000), false);
+  slow.pause('a');
+  assert.equal(slow.updateParticipantStats('b', 5000, 1000), true);
+  assertLead(2500, () => slow.play('a'));
+  slow.pause('a');
+  slow.removeParticipant('b');
+  assertLead(800, () => slow.play('a'));
+  console.log('Room playback: recovery, readiness, completion, repeat, shuffle, replay, metadata and adaptive scheduling checks passed');
 }

@@ -25,7 +25,7 @@ All routes bind ownership to the authenticated JWT subject. Caller-supplied user
 - `POST /recommendations/events`: `{eventId,artistId,kind,context?,secondsListened?}`. Supported kinds: LIKE, DISLIKE, OPEN, QUEUE, PLAY; context PERSONAL/ROOM.
 - `DELETE /recommendations/profile`: reset interests and feedback.
 
-The deprecated `/search/recommendations` endpoint now uses authenticated ownership and this same discovery contract. It no longer returns provider-derived track rails. Any external clients using its older `sections[].tracks` shape must migrate to `/recommendations/feed`.
+Native discovery uses `/recommendations/feed`. The legacy `/search/recommendations` track contract is separate and should not be used by the Mac client; clients must coordinate any change to its `sections[].tracks` response shape.
 
 ## Schema rollout and verification
 

@@ -12,7 +12,7 @@ async function main() {
   const url = new URL(databaseURL);
   if (!['127.0.0.1', 'localhost'].includes(url.hostname) || url.pathname !== '/syncbeats_recommendations_test') throw new Error('Refusing to run API tests outside the isolated local test database.');
   process.env.DATABASE_URL = databaseURL;
-  process.env.JWT_SECRET = randomUUID();
+  process.env.JWT_SECRET = 'isolated-recommendation-api-test-secret';
   const { createRecommendationRoutes } = await import('../handlers/RecommendationRoutes');
   const { createHistoryRoutes } = await import('../handlers/HistoryRoutes');
   const { createSearchRoutes } = await import('../handlers/SearchRoutes');
