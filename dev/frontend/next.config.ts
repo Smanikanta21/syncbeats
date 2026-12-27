@@ -27,6 +27,12 @@ const nextConfig: NextConfig = {
       },
     ],
   },
+  async headers() {
+    return [{
+      source: '/test/:path*',
+      headers: [{ key: 'Cache-Control', value: 'private, no-store, max-age=0' }],
+    }];
+  },
   async redirects() {
     return [
       {

@@ -19,7 +19,7 @@ export default function SessionLayout({ children }: { children: React.ReactNode 
   const { user, device, needsDeviceRename, emailVerified, loading, serverError, resendVerification, renameDevice, replaceDevice } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
-  const isRoom = pathname?.startsWith("/room/") && pathname !== "/room/default";
+  const isRoom = (pathname?.startsWith("/room/") || pathname?.startsWith("/test/room/")) && pathname !== "/room/default";
   const isProfile = pathname?.includes("/profile");
   const isHub = pathname === "/hub";
   const [deviceName, setDeviceName] = useState("");
