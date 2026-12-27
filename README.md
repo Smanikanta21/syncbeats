@@ -80,7 +80,7 @@ A single Node process owns live room state. **Redis is optional** and its Socket
 
 ## Measure performance
 
-From `dev/frontend`, run `npm run probe:latency -- https://api.syncbeats.in` to [measure the live connection](docs/PERFORMANCE.md#measure-a-production-connection) without joining a room. Omit the URL to test localhost.
+From `dev/frontend`, run `npm run probe:latency -- https://api.syncbeats.in` to [measure the live connection](docs/PERFORMANCE.md#measure-a-production-connection) without joining a room. Omit the URL to test localhost. For an end-to-end check, [preview the local player against production](docs/PERFORMANCE.md#preview-the-web-player-against-the-live-api) in a dedicated test room. This uses live data.
 
 Saved songs appear as soon as the database responds. Search results use short-lived metadata caching and PostgreSQL trigram indexes. The [performance guide](docs/PERFORMANCE.md) includes before-and-after timings, a disposable 100,000-song fixture, a three-client network probe and instructions for reading `Server-Timing`. Report browser, devices and network conditions with results. Ping time alone cannot demonstrate speaker alignment.
 

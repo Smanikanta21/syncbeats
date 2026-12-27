@@ -12,6 +12,9 @@ export function getRestUrl(): string {
 export function getServerUrl(): string {
   // Next dev proxies HTTP; Socket.IO uses the backend on the current LAN host.
   if (typeof window !== 'undefined' && process.env.NODE_ENV === 'development') {
+    if (process.env.NEXT_PUBLIC_PREVIEW_PRODUCTION === '1' && window.location.hostname === '127.0.0.1') {
+      return 'https://api.syncbeats.in';
+    }
     return `${window.location.protocol}//${window.location.hostname}:4000`;
   }
   if (typeof window !== 'undefined' && window.location.hostname) {
