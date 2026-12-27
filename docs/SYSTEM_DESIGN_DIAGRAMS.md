@@ -128,15 +128,17 @@ flowchart TD
   Share -->|No| Lookup["RapidAPI lookup with 7s deadline"]
   Join --> Result["Shared result"]
   Lookup --> Result
-  Result -->|Available| URL["Return 302 redirect or JSON"]
-  Result -->|Unavailable| Error["Show retry or skip"]
+  Result -->|Available| URL["Web reads JSON link, native follows 302"]
+  Result -->|Transient error| Retry["One bounded retry when time permits"]
+  Retry --> Room
+  Result -->|Unavailable or exhausted| Error["Retry countdown where applicable and Skip"]
   Cache -->|Yes| URL
   URL --> CDN["Browser streams directly from CDN"]
   CDN --> Ready["Report canplay to room"]
   Ready --> Play["Start at shared epoch"]
 ```
 
-[Streaming mode](../dev/frontend/lib/catalogStream.ts) loads only the selected track. Switching tracks releases the previous media source. The [buffered option](AUDIO_DELIVERY.md) fetches the whole track into browser memory and supports next-track prefetch. The room stays paused if the readiness timer expires with no playable participant.
+[Streaming mode](../dev/frontend/lib/catalogStream.ts) loads only the selected track. The island shows lookup, buffering, recovery and room readiness separately. [Recovery deadlines](AUDIO_DELIVERY.md#loading-and-recovery) distinguish a transfer that is still making progress from a stalled CDN. Switching tracks cancels the previous lookup and releases its media source. The [buffered option](AUDIO_DELIVERY.md) fetches the whole track into browser memory and supports next-track prefetch. The room stays paused if the readiness timer expires with no playable participant.
 
 ### Independent fetches and refreshes
 

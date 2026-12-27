@@ -2,9 +2,18 @@
 
 ## Web rooms stream catalog audio from the CDN
 
-By default, the room player assigns `/api/rooms/:roomId/yt-resolve?videoId=:id` to an anonymous HTML audio element. The backend redirects it to a short-lived HTTPS provider URL. The browser requests media directly from the CDN and controls buffering and byte ranges. A fast connection can still buffer an entire song. The app does not assemble a full song Blob, decode it into an AudioBuffer or prefetch the next track in this mode.
+The room player requests `/api/rooms/:roomId/yt-resolve?videoId=:id&format=json` once to read the HTTP status and a short-lived HTTPS provider URL. It assigns only that URL to an anonymous HTML audio element. The browser requests media directly from the CDN and controls buffering and byte ranges. A fast connection can still buffer an entire song. The app does not assemble a full song Blob, decode it into an AudioBuffer or prefetch the next track in this mode.
 
-The play/pause control shows a spinner during startup and rebuffering. On `canplay`, the client reports readiness to the room. The player uses the shared room epoch, clock offset and output latency to time playback, then reads the media element's position for drift correction. Audio passes through the existing Web Audio gain, EQ and analyser. The CDN must allow anonymous cross-origin media for that graph. An early startup error allows one link refresh within a shared 9.5-second startup budget. Retry and skip remain available after failure.
+The play/pause control shows a spinner during startup and rebuffering. On `canplay`, the client reports readiness to the room. The player uses the shared room epoch, clock offset and output latency to time playback, then reads the media element's position for drift correction. Audio passes through the existing Web Audio gain, EQ and analyser. The CDN must allow anonymous cross-origin media for that graph.
+
+### Loading and recovery
+
+The island keeps the selected title and cover visible. It shows **Finding stream** during lookup, **Buffering audio** while the CDN prepares playback, **Waiting for devices** during the room gate and **Rebuffering** for interruptions longer than 120 ms. Transfer percentages apply to actual file transfers.
+
+- Resolve within 9.5 seconds including at most one automatic retry. **Reconnecting** covers transient gateway or network errors and early media errors. Honor the service's retry delay when it fits. Allow 3.1 seconds before requesting a new CDN link after an early media error.
+- After a link arrives, allow up to 10 seconds without media progress and 30 seconds total to reach `canplay`. An already playing stream gets 15 seconds to recover from a stall. Skipping cancels the request, media source and timers.
+- A JSON 502 or 504 can reflect a server-side negative cache entry. Show a countdown for the 15-second cache window and keep Skip available. A 429 uses the server's retry delay or a 60-second default. Retry requests a refreshed link and clears the listener's blocked state before asking the room to play.
+- The room gate remains ten seconds. A slow listener can catch up to a playing room. If nobody became ready, the room remains paused until a new play command.
 
 ## How the resolver keeps playback responsive
 
@@ -32,7 +41,7 @@ Browser/OS memory management remains platform behavior; this means no app-manage
 
 Native Mac storage/playback is unchanged. Native clients omit `format=json` and receive a 302 CDN redirect from the same resolver. The old `/rooms/:roomId/yt-proxy` and `/search/youtube/download` URLs are compatibility resolver/redirect aliases and never stream audio bytes.
 
-The `/files/:filename`, server seed upload and server audio-prefetch handlers, audio cache utilities and audio storage mounts have been removed. This source change does not delete existing production Docker volumes. Deploy the backend resolver before the updated frontend; no deployment is part of this local change.
+The `/files/:filename`, server seed upload and server audio-prefetch handlers, audio cache utilities and audio storage mounts have been removed. This source change does not delete existing production Docker volumes. Deploy the backend resolver before the updated frontend.
 
 ## Timing and validation
 

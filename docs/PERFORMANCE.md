@@ -1,5 +1,13 @@
 # Search and playback performance
 
+## Measure a production connection
+
+From `dev/frontend` on Node 24, use `npm run probe:latency -- https://api.syncbeats.in`. With no URL it defaults to the local server. The [probe](../dev/frontend/tooling/probe-latency.mjs) opens one WebSocket and sends 16 sequenced clock probes. It does not join a room, change playback, use provider quota or need a staging container. Run from each network you want to compare. Keep the mixed-load benchmark below on loopback.
+
+The client calculates round trip as `(t3 − t0) − (t2 − t1)` and server clock offset as `((t1 − t0) + (t2 − t3)) / 2`. The two estimates answer different questions. An asymmetric link can bias the offset by half the difference in directional delays. Do not add a regional constant or half the RTT to the shared epoch. The server uses fresh, unblocked participants' median round trips and interquartile jitter to [choose a lead](../dev/syncbeats-server/src/core/PlaybackTiming.ts) between 800 and 2500 ms. Each client's output latency is applied once when scheduling audio.
+
+For a release check, use a dedicated test room. Open three independent clients, select one track and compare the resolver's `Server-Timing` values for a miss, shared requests and cache hits. Verify that each client receives media from the CDN, reaches `canplay`, reports readiness and receives the same playback epoch. Record startup separately from RTT. Test failure responses in an isolated room with intercepted network requests. Verify physical speaker alignment separately.
+
 ## Local audit, 20 December 2026
 
 On one development Mac with Node 24.18 and PostgreSQL 16, the following times include the loopback HTTP request and JSON parsing. Each measurement used three warmups and 40 sequential requests, with nearest-rank percentiles. The comparison mounted the two Express search routers in isolation using source at `323b9a5a` and the updated working tree. Both databases had the same synthetic data, with the new trigram indexes only on the updated copy. The test excludes proxy hops, internet providers, Sentry, real user data and playback.

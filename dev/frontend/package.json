@@ -9,6 +9,7 @@
     "lint": "eslint",
     "typecheck": "tsc --noEmit --incremental false",
     "test": "node --test tests/*.test.mjs components/room/SyncedLyrics.parse.test.mjs",
+    "probe:latency": "node tooling/probe-latency.mjs",
     "brand:generate": "node tooling/generate-brand-assets.mjs"
   },
   "dependencies": {

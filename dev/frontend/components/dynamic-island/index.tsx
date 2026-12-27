@@ -5,7 +5,7 @@ import { usePathname } from "next/navigation";
 import dynamic from 'next/dynamic';
 import {
   Disc, Pause, Play, SkipForward, SkipBack, Upload,
-  Loader2, AlertCircle, AlertTriangle, Activity,
+  Loader2, RotateCw, AlertTriangle, Activity,
   ChevronLeft, Search, FastForward, Rewind, LogOut, Users,
   Radio, Volume2, VolumeX, UserPlus, Send, LayoutGrid, MessageSquare, Compass
 } from "lucide-react";
@@ -31,7 +31,7 @@ const SearchTab = dynamic(() => import('../room/SearchTab').then(module => modul
 import { useSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { trackCacheKey } from "../../lib/trackIdentity";
-import { INITIAL_ISLAND, islandReducer, islandView, type IslandActivity, type IslandView } from './state';
+import { INITIAL_ISLAND, islandReducer, islandView, playbackActivity, type IslandActivity, type IslandView } from './state';
 import { useIslandDock, useIslandSize, useIslandViewport } from './useDock';
 
 // ─────────────────────────────────────────────────────────
@@ -142,6 +142,13 @@ function cleanTrackTitle(title: string | null | undefined): string {
   }
 
   return fileName || 'Unknown Track';
+}
+
+function IslandArtwork({ src }: { src: string }) {
+  const [broken, setBroken] = useState(false);
+  return broken ? <Disc aria-hidden className="size-1/2 text-white/65" />
+    : <img alt="" src={src} draggable={false} onError={() => setBroken(true)}
+        className="size-full object-cover select-none pointer-events-none" />;
 }
 
 function getTrackThumbnail(trackUrl: string | undefined | null, quality: 'hq' | 'mq' = 'mq'): string | null {
@@ -327,7 +334,7 @@ const tabVariants = {
 // ─────────────────────────────────────────────────────────
 
 const PlayerTab = ({
-  effectivePlaying, trackTitle, trackUrl, isReady, error, downloadProgress, loadingAudio,
+  effectivePlaying, trackTitle, trackUrl, isReady, error, downloadProgress, loadingAudio, playback, retryIn,
   duration, onToggle, onNext, onPrev, onSeek,
   onTabChange, isRoom, roomParticipants, pendingRequestsCount, isHost, isPrivate,
   isVisible = true,
@@ -335,10 +342,9 @@ const PlayerTab = ({
   const isYt = !!trackUrl?.startsWith("youtube:") || !!trackUrl?.startsWith("ws-p2p:yt:");
   const thumbnailUrl = getTrackThumbnail(trackUrl, 'hq');
   const trackInitials = cleanTrackTitle(trackTitle).substring(0, 2).toUpperCase();
-  const [showErrorDetails, setShowErrorDetails] = useState(false);
 
-  const isRoomReady = isRoom && roomParticipants ? roomParticipants.every((p: any) => p.isReady) : true;
-  const loadingParticipants = isRoom && roomParticipants ? roomParticipants.filter((p: any) => !p.isReady) : [];
+  const isRoomReady = isRoom && roomParticipants ? roomParticipants.every((p: any) => p.isReady || p.isBlocked) : true;
+  const loadingParticipants = isRoom && roomParticipants ? roomParticipants.filter((p: any) => !p.isReady && !p.isBlocked) : [];
 
   return (
     <div className="relative w-full flex flex-col px-4 sm:px-6 py-4 gap-3 sm:gap-4">
@@ -348,7 +354,7 @@ const PlayerTab = ({
           thumbnailUrl ? "border-white/20" : isYt ? "bg-[#FF0000]/10 border-[#FF0000]/20" : "bg-white/10 border-white/10"
         }`}>
           {thumbnailUrl
-            ? <img src={thumbnailUrl} draggable={false} onContextMenu={e => e.preventDefault()} className="w-full h-full object-cover select-none pointer-events-none no-touch-select" />
+            ? <IslandArtwork key={thumbnailUrl} src={thumbnailUrl} />
             : <span className="text-lg sm:text-xl font-black text-white/80 select-none">{trackInitials}</span>}
         </div>
 
@@ -356,49 +362,30 @@ const PlayerTab = ({
           <div className="font-bold text-white text-[16px] sm:text-[17px] truncate leading-tight tracking-tight">
             {cleanTrackTitle(trackTitle)}
           </div>
-          <div
-            className={`text-[12px] sm:text-[13px] truncate mt-0.5 transition-colors ${
-              error ? "text-[#FF0000]/80 cursor-pointer hover:text-[#FF0000]" : "text-white/50"
-            }`}
-            onClick={e => { if (error) { e.stopPropagation(); setShowErrorDetails(p => !p); } }}
-          >
-            {error ? (
-              <span className="flex items-center gap-1"><AlertCircle className="w-3.5 h-3.5" /> Failed • Tap for info</span>
-            ) : isReady && !isRoomReady ? "Syncing to peers…"
-              : isReady ? "Ready to play"
-              : "Preparing audio…"}
+          <div role="status" className={cn("mt-1 text-xs leading-4", error ? "text-amber-200" : "text-white/65")}>
+            {playback?.label || (effectivePlaying ? "Playing" : isReady ? "Ready to play" : "Preparing audio")}
           </div>
-
-          <AnimatePresence>
-            {error && showErrorDetails && (
-              <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }}>
-                <div className="bg-[#FF0000]/10 border border-[#FF0000]/20 rounded-lg p-2.5 text-[11px] text-[#FF0000]/90 mt-2">
-                  <p className="font-bold mb-1">Playback failed</p>
-                  <p className="opacity-80">{error}</p>
-                </div>
-              </motion.div>
-            )}
-          {isReady && loadingParticipants.length > 0 && (
-            <p className="mt-1 text-[11px] text-white/40">{loadingParticipants.length} {loadingParticipants.length === 1 ? 'device is' : 'devices are'} preparing audio</p>
+          {!error && isReady && loadingParticipants.length > 0 && !playback && (
+            <p className="mt-1 text-[11px] text-white/50">{loadingParticipants.length} {loadingParticipants.length === 1 ? 'device is' : 'devices are'} preparing audio</p>
           )}
-          </AnimatePresence>
         </div>
-
-        <div className="flex items-center gap-3 sm:gap-4 shrink-0 pr-1 pt-0.5">
-          {error ? <AlertCircle className="w-5 h-5 text-[#FF0000]/80" />
-                        : <AudioBars isPlaying={effectivePlaying} isSmall={false} isVisible={isVisible} />}
-        </div>
+        {!playback && <AudioBars isPlaying={effectivePlaying} isSmall={false} isVisible={isVisible} />}
       </div>
 
-      {!error && (!isReady || !isRoomReady) && !(loadingAudio && isStreamTrack(trackUrl)) && (
+      {error ? (
+        <div className="flex gap-2">
+          <button type="button" onClick={onToggle} disabled={retryIn > 0} className="flex-1 h-11 rounded-full bg-white text-black text-sm font-semibold disabled:bg-white/20 disabled:text-white/75">
+            {retryIn ? `Retry in ${retryIn}s` : 'Retry'}
+          </button>
+          <button type="button" onClick={onNext} className="flex-1 h-11 rounded-full bg-white/10 text-white text-sm font-semibold">Skip</button>
+        </div>
+      ) : playback ? null : !isReady || !isRoomReady ? (
         <SyncProgressBar activity={{
           id: 'player-preparation', status: 'active',
           label: !isReady ? 'Preparing audio' : 'Waiting for devices',
-          progress: !isReady ? (downloadProgress > 0 ? downloadProgress : null) : null,
+          progress: !isReady && downloadProgress > 0 ? downloadProgress : null,
         }} />
-      )}
-
-      <RealtimeProgressBar duration={duration} onSeek={onSeek} isPlaying={effectivePlaying} isVisible={isVisible} />
+      ) : <RealtimeProgressBar duration={duration} onSeek={onSeek} isPlaying={effectivePlaying} isVisible={isVisible} />}
 
       {isRoom && isHost && isPrivate && pendingRequestsCount > 0 && (
         <button type="button" onClick={() => onTabChange('requests')} className="flex h-9 items-center justify-center gap-2 rounded-xl bg-white/5 px-3 text-xs text-white/70 hover:bg-white/10">
@@ -419,11 +406,11 @@ const PlayerTab = ({
           <button type="button" aria-label="Previous track" onClick={e => { e.stopPropagation(); onPrev(e); }} className="p-1 sm:p-2 rounded-full transition-colors pointer-events-auto active:scale-95">
             <SkipBack className="w-6 h-6 sm:w-7 sm:h-7 text-white" fill="currentColor" />
           </button>
-          <button type="button" aria-busy={loadingAudio} aria-label={loadingAudio ? "Loading audio" : effectivePlaying ? "Pause" : "Play"} onClick={e => { e.stopPropagation(); onToggle(e); }} className="p-1 sm:p-2 rounded-full transition-colors pointer-events-auto active:scale-95">
+          {!error && (<button type="button" aria-busy={loadingAudio} aria-label={loadingAudio ? "Loading audio" : effectivePlaying ? "Pause" : "Play"} onClick={e => { e.stopPropagation(); onToggle(e); }} className="p-1 sm:p-2 rounded-full transition-colors pointer-events-auto active:scale-95">
             {loadingAudio ? <Loader2 aria-hidden="true" className="w-8 h-8 sm:w-9 sm:h-9 text-white motion-safe:animate-spin" /> : effectivePlaying
               ? <Pause className="w-8 h-8 sm:w-9 sm:h-9 text-white" fill="currentColor" />
               : <Play className="w-8 h-8 sm:w-9 sm:h-9 ml-1 text-white" fill="currentColor" />}
-          </button>
+          </button>)}
           <button type="button" aria-label="Next track" onClick={e => { e.stopPropagation(); onNext(e); }} className="p-1 sm:p-2 rounded-full transition-colors pointer-events-auto active:scale-95">
             <SkipForward className="w-6 h-6 sm:w-7 sm:h-7 text-white" fill="currentColor" />
           </button>
@@ -698,7 +685,7 @@ const RoomPill = ({
       {/* Tiny thumbnail or disc */}
       <div className="w-7 h-7 rounded-[9px] shrink-0 overflow-hidden flex items-center justify-center bg-white/10">
         {showAlbumArt && thumbUrl
-          ? <img src={thumbUrl} draggable={false} onContextMenu={e => e.preventDefault()} className="w-full h-full object-cover select-none pointer-events-none no-touch-select" />
+          ? <IslandArtwork key={thumbUrl} src={thumbUrl} />
           : <Disc className={`w-4 h-4 text-white/60 ${effectivePlaying ? "animate-[spin_4s_linear_infinite]" : ""}`} />}
       </div>
       {/* Dynamic Right Side: Seek | Vol | EQ | Play */}
@@ -799,29 +786,33 @@ const RoomExtendedPill = ({
   const thumbUrl = getTrackThumbnail(trackUrl, 'mq');
   const title = trackTitle ? cleanTrackTitle(trackTitle) : 'SyncBeats';
 
-  // If there's an active audio error (decoding failed / blocked track), display error alert in Dynamic Island
-  if (audio.error) {
+  if (activity?.playback) {
+    const failed = activity.status === 'failed';
     return (
-      <div
-        className="absolute inset-0 flex items-center justify-between px-3 gap-2 bg-bad-950/90 border border-bad-500/50 rounded-full text-bad-200 cursor-pointer pointer-events-auto shadow-[0_0_25px_color-mix(in_srgb,var(--color-bad-500)_50%,transparent)]"
-        onPointerDown={e => e.stopPropagation()}
-        title="Playback error"
-      >
-        <div className="flex items-center gap-2 min-w-0 flex-1">
-          <AlertCircle className="w-4 h-4 text-bad-400 shrink-0 animate-bounce" />
-          <span className="text-[10px] font-bold text-bad-200 truncate">
-            {audio.error}
-          </span>
+      <div className="absolute inset-0 flex items-center gap-2 pl-3 pr-2" data-playback={activity.status}>
+        <div className="relative grid size-9 shrink-0 place-items-center overflow-hidden rounded-xl bg-white/10">
+          {thumbUrl ? <IslandArtwork key={thumbUrl} src={thumbUrl} /> : <Disc className="size-5 text-white/65" />}
         </div>
-        <button type="button" onClick={e => { e.stopPropagation(); onRetry(); }} className="min-w-11 min-h-11 text-[10px] font-bold focus-visible:outline-2 focus-visible:outline-white">
-          Retry
-        </button>
-        <button
-          type="button"
-          onClick={(e) => { e.stopPropagation(); onNextTrack?.(); }}
-          className="min-h-11 min-w-11 px-2 rounded-full bg-bad-500/30 hover:bg-bad-500/50 text-[10px] font-black text-bad-100 flex items-center gap-1 shrink-0 transition-all border border-bad-400/30 focus-visible:outline-2 focus-visible:outline-white"
-        >
-          Skip <SkipForward className="w-3 h-3" />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[13px] font-semibold leading-5 tracking-tight text-white">{title}</div>
+          <div role="status" className={cn("flex items-center gap-1.5 text-[11px] leading-4", failed ? "text-amber-200" : "text-white/70")}>
+            {!failed && <Loader2 aria-hidden className="size-3 shrink-0 motion-safe:animate-spin" />}
+            <span className="truncate">{activity.label}</span>
+          </div>
+        </div>
+        {failed && (
+          <button type="button" onPointerDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); onRetry(); }}
+            disabled={audio.retryIn > 0} aria-label={audio.retryIn ? `Retry in ${audio.retryIn} seconds` : "Retry"}
+            className="grid h-11 min-w-11 shrink-0 place-items-center rounded-full text-xs font-semibold text-white focus-visible:outline-white">
+            <span className="flex items-center gap-1 rounded-full bg-white/15 px-3 py-2 tabular-nums">
+              {audio.retryIn ? <><RotateCw aria-hidden className="size-3" />{audio.retryIn}s</> : 'Retry'}
+            </span>
+          </button>
+        )}
+        <button type="button" aria-label="Skip track" onPointerDown={e => e.stopPropagation()}
+          onClick={e => { e.stopPropagation(); onNextTrack?.(); }}
+          className="grid size-11 shrink-0 place-items-center rounded-full bg-white/10 text-white hover:bg-white/20 focus-visible:outline-white">
+          <SkipForward aria-hidden className="size-4 fill-current" />
         </button>
       </div>
     );
@@ -837,7 +828,7 @@ const RoomExtendedPill = ({
         {/* Thumbnail */}
         <div className="w-7 h-7 rounded-[9px] shrink-0 overflow-hidden bg-white/10 flex items-center justify-center">
           {thumbUrl
-            ? <img src={thumbUrl} draggable={false} onContextMenu={e => e.preventDefault()} className="w-full h-full object-cover select-none pointer-events-none no-touch-select" />
+            ? <IslandArtwork key={thumbUrl} src={thumbUrl} />
             : isSyncing
             ? <Loader2 className={`w-4 h-4 text-white/50 animate-spin`} />
             : <Disc className={`w-3.5 h-3.5 text-white/60 ${effectivePlaying ? "animate-[spin_4s_linear_infinite]" : ""}`} />}
@@ -933,7 +924,10 @@ export function DynamicIsland() {
   const isMobile = windowWidth > 0 && windowWidth < 768;
   const isHost = hostId === user?.id;
   const hasTrack = audio.hasTrack;
-  const loadingAudio = audio.isBuffering || (incomingTrack?.status === 'active' && incomingTrack.id.startsWith('resolve:'));
+  const lookup = !hasTrack && incomingTrack?.roomId === roomId && incomingTrack.id.startsWith('resolve:') ? incomingTrack : null;
+  const loadingAudio = audio.isBuffering || lookup?.status === 'active';
+  const playbackError = audio.error || (lookup?.status === 'failed' ? 'No playable version found' : null);
+  const playbackTitle = lookup?.title || audio.trackTitle;
   const effectivePlaying = isRoom ? isRoomPlaying : audio.isPlaying;
   const activeSocketIds = useMemo(
     () => new Set(roomParticipants.filter(p => !p.isReady && !p.isBlocked).map(p => p.socketId)),
@@ -1130,15 +1124,14 @@ export function DynamicIsland() {
   const [isBufferingStuck, setIsBufferingStuck] = useState(false);
 
   useEffect(() => {
+    setIsBufferingStuck(false);
     if (hasTrack && !audio.isReady && audio.downloadProgress === 0 && !audio.error) {
       const timer = setTimeout(() => {
         setIsBufferingStuck(true);
       }, 5000);
       return () => clearTimeout(timer);
-    } else {
-      setIsBufferingStuck(false);
     }
-  }, [hasTrack, audio.isReady, audio.downloadProgress, audio.error]);
+  }, [hasTrack, audio.trackUrl, audio.isReady, audio.downloadProgress, audio.error]);
 
   const activity = useMemo<IslandActivity | null>(() => {
     if (!isRoom) return null;
@@ -1150,11 +1143,18 @@ export function DynamicIsland() {
         : transfer.status === 'cancelled' ? 'Transfer cancelled'
         : transfer.status === 'complete' ? 'Added to queue' : prefix + transfer.title,
     });
-    if (hasTrack && audio.error) return { id: 'audio:' + trackCacheKey(audio.trackUrl || ''), label: audio.error, status: 'failed', progress: null };
-    if (loadingAudio && (isStreamTrack(audio.trackUrl) || !hasTrack)) return null;
+    const playback = playbackActivity({
+      id: lookup?.id || 'audio:' + trackCacheKey(audio.trackUrl || ''),
+      error: playbackError, finding: lookup?.status === 'active',
+      streaming: hasTrack && !!ytId(audio.trackUrl),
+      phase: isStreamTrack(audio.trackUrl) ? audio.streamPhase : 'buffering',
+      slow: isBufferingStuck,
+      ready: audio.isReady, buffering: loadingAudio, waitingForPeers: pendingPlay && activeSocketIds.size > 0,
+    });
+    if (playback) return playback;
     if (hasTrack && !audio.isReady) return {
       id: 'audio:' + trackCacheKey(audio.trackUrl || ''), status: 'active',
-      label: audio.downloadProgress >= 100 ? 'Preparing audio' : 'Downloading track',
+      label: audio.downloadProgress >= 100 ? 'Preparing audio' : 'Loading audio',
       progress: audio.downloadIndeterminate || audio.downloadProgress >= 100 ? null : audio.downloadProgress,
     };
     if (upload.activity?.roomId === roomId && upload.activity.status === 'active') return fromTransfer(upload.activity, 'Adding: ');
@@ -1168,7 +1168,7 @@ export function DynamicIsland() {
     if (upload.activity?.roomId === roomId) return fromTransfer(upload.activity, '');
     if (incomingTrack?.roomId === roomId) return fromTransfer(incomingTrack, '');
     return null;
-  }, [isRoom, roomId, hasTrack, loadingAudio, audio.error, audio.trackUrl, audio.isReady, audio.downloadProgress, audio.downloadIndeterminate,
+  }, [isRoom, roomId, hasTrack, loadingAudio, lookup, playbackError, isBufferingStuck, audio.streamPhase, audio.trackUrl, audio.isReady, audio.downloadProgress, audio.downloadIndeterminate,
       upload.activity, incomingTrack, pendingPlay, isAnyOtherDeviceBuffering, activeSocketIds, deviceSyncProgress]);
 
   useEffect(() => { dispatchIsland({ type: 'reset' }); }, [pathname]);
@@ -1194,11 +1194,11 @@ export function DynamicIsland() {
 
   // ── Default to search tab if manually expanded with no track and player tab active
   useEffect(() => {
-    if (isRoom && !hasTrack && islandState === "expanded" && activeTab === "player") {
+    if (isRoom && !hasTrack && !lookup && islandState === "expanded" && activeTab === "player") {
       setInitialSearchMode("youtube");
       setActiveTab("search");
     }
-  }, [isRoom, hasTrack, islandState, activeTab]);
+  }, [isRoom, hasTrack, lookup, islandState, activeTab]);
 
   const showVolIndicator = useCallback((deltaOrAbs: number, isAbsolute = false) => {
     setVolIndicator({ amount: deltaOrAbs, text: isAbsolute ? `${deltaOrAbs}%` : `${deltaOrAbs > 0 ? "+" : ""}${deltaOrAbs}%` });
@@ -1318,12 +1318,12 @@ export function DynamicIsland() {
     e?.stopPropagation();
     audio.unlockAudio();
     if (isRoom && roomId) {
-      if (effectivePlaying || pendingPlay) pause();
+      if (!playbackError && (effectivePlaying || pendingPlay)) pause();
       else play();
     } else {
       audio.toggle();
     }
-  }, [audio, isRoom, roomId, effectivePlaying, pendingPlay, play, pause]);
+  }, [audio, isRoom, roomId, playbackError, effectivePlaying, pendingPlay, play, pause]);
 
   const handleNext = useCallback((e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -1354,7 +1354,7 @@ export function DynamicIsland() {
         e.preventDefault();
         audio.unlockAudio();
         if (state.isRoom && state.roomId) {
-          if (state.effectivePlaying || state.pendingPlay) pause();
+          if (!playbackError && (state.effectivePlaying || state.pendingPlay)) pause();
           else play();
         } else audio.toggle();
       } else if (e.code === "ArrowLeft") {
@@ -1405,7 +1405,7 @@ export function DynamicIsland() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [audio, play, pause, seek]);
+  }, [audio, playbackError, play, pause, seek]);
 
   const isSyncingNow = isRoom && activity?.status === 'active';
 
@@ -1433,7 +1433,7 @@ export function DynamicIsland() {
   const expandedSize = expandedPanelSize(viewportBounds, activeTab, measuredContentHeight);
   const expandedWidth = expandedSize.width;
   const expandedHeight = expandedSize.height;
-  const extendedHeight = Math.min((isSyncingNow || hasPending) ? EXTENDED_ACTIVITY_HEIGHT : EXTENDED_PLAYER_HEIGHT, maxIslandHeight);
+  const extendedHeight = Math.min((!activity?.playback && (isSyncingNow || hasPending)) ? EXTENDED_ACTIVITY_HEIGHT : EXTENDED_PLAYER_HEIGHT, maxIslandHeight);
   const dropZoneSize = Math.min(240, availableWidth, maxIslandHeight);
   const currentWidth = wiggle || isSwallowing ? dropZoneSize
     : radialSnapInfo?.isOpen ? Math.min(265, availableWidth)
@@ -1517,7 +1517,8 @@ export function DynamicIsland() {
     if (previewTimerRef.current) clearTimeout(previewTimerRef.current);
     previewTimerRef.current = null;
     setSlideDir(0);
-    if (!hasTrack) { setInitialSearchMode('youtube'); setActiveTab('search'); }
+    if (!hasTrack && !lookup) { setInitialSearchMode('youtube'); setActiveTab('search'); }
+    else if (activity?.playback) setActiveTab('player');
     dispatchIsland({ type: 'open' });
   };
 
@@ -1535,7 +1536,7 @@ export function DynamicIsland() {
       <div 
         className="fixed z-[100] flex flex-col items-center pointer-events-none left-1/2 -translate-x-1/2"
         style={{
-          top: "max(calc(1.75rem + 2px), calc(env(safe-area-inset-top, 0px) + 0.5rem + 2px))",
+          top: "max(20px, calc(env(safe-area-inset-top, 0px) + 10px))",
         }}
       >
         {/* relative: anchors the secondary circle to the island's right edge.
@@ -1642,7 +1643,7 @@ export function DynamicIsland() {
                 <RoomPill
                   loadingAudio={loadingAudio}
                   effectivePlaying={effectivePlaying}
-                  trackTitle={audio.trackTitle}
+                  trackTitle={playbackTitle}
                   trackUrl={audio.trackUrl}
                   isRoom={isRoom}
                   isSyncing={isSyncingNow}
@@ -1667,7 +1668,7 @@ export function DynamicIsland() {
                 <RoomExtendedPill
                   loadingAudio={loadingAudio}
                   effectivePlaying={effectivePlaying}
-                  trackTitle={audio.trackTitle}
+                  trackTitle={playbackTitle}
                   trackUrl={audio.trackUrl}
                   activity={activity}
                   notice={island.notice}
@@ -1679,8 +1680,8 @@ export function DynamicIsland() {
                   volIndicator={volIndicator}
                   onTogglePlayback={handleToggle}
                   isStuck={isBufferingStuck}
-                  onNextTrack={nextTrack}
-                  onRetry={() => { audio.unlockAudio(); audio.retryTrack(); play(); }}
+                  onNextTrack={handleNext}
+                  onRetry={handleToggle}
                 />
               </motion.div>
             )}
@@ -1705,10 +1706,12 @@ export function DynamicIsland() {
                       <PlayerTab
                         loadingAudio={loadingAudio}
                         effectivePlaying={effectivePlaying}
-                        trackTitle={audio.trackTitle}
+                        trackTitle={playbackTitle}
                         trackUrl={audio.trackUrl}
                         isReady={audio.isReady}
-                        error={audio.error}
+                        error={playbackError}
+                        retryIn={audio.retryIn}
+                        playback={activity?.playback ? activity : null}
                         downloadProgress={audio.downloadProgress}
                         audio={audio}
                         deviceSyncProgress={deviceSyncProgress}
@@ -1745,9 +1748,10 @@ export function DynamicIsland() {
                         isSearchOnly={false} 
                         isPlaying={audio.isPlaying}
                         hasTrack={hasTrack}
-                        onSuccess={() => {
+                        onSuccess={(playNow) => {
                           setActiveTab('player');
-                          dispatchIsland({ type: 'submitted', id: `enqueue:${roomId}:${++submissionRef.current}` });
+                          if (playNow) dispatchIsland({ type: 'close' });
+                          else dispatchIsland({ type: 'submitted', id: `enqueue:${roomId}:${++submissionRef.current}` });
                           restoreTriggerFocus();
                         }}
                       />
