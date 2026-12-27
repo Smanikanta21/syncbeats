@@ -8,7 +8,7 @@ import { useBeatScheduler } from "../../hooks/useBeatScheduler";
 import { cn } from "../../lib/utils";
 import { getTrackThumbnailUrl } from "../../lib/colorExtractor";
 import {
-  Check, Clock, Copy, Disc3, SkipBack, SkipForward, Play, Pause, Menu
+  Check, Clock, Copy, Disc3, SkipBack, SkipForward, Play, Pause, Menu, Loader2
 } from "lucide-react";
 import { DevicesPane } from "./DevicesPane";
 import { RoomConnectionPanel } from "./RoomConnectionPanel";
@@ -47,6 +47,7 @@ interface RoomDashboardProps {
   audio: {
     isPlaying: boolean;
     isReady: boolean;
+    isBuffering: boolean;
     hasTrack: boolean;
     trackTitle: string | null;
     trackArtist?: string | null;
@@ -454,8 +455,8 @@ export function RoomDashboard({
               <button onClick={onPrev} className="p-2.5 rounded-full bg-foreground/5 hover:bg-foreground/15 text-foreground/80 transition-all">
                 <SkipBack className="w-4 h-4" />
               </button>
-              <button onClick={isPlaying ? onPause : onPlay} className="p-3.5 rounded-full bg-foreground text-background shadow-lg hover:scale-105 transition-all">
-                {isPlaying ? <Pause className="w-5 h-5 fill-background" /> : <Play className="w-5 h-5 fill-background ml-0.5" />}
+              <button aria-busy={audio.isBuffering} aria-label={audio.isBuffering ? "Loading audio" : isPlaying ? "Pause" : "Play"} onClick={isPlaying ? onPause : onPlay} className="p-3.5 rounded-full bg-foreground text-background shadow-lg hover:scale-105 transition-all">
+                {audio.isBuffering ? <Loader2 aria-hidden="true" className="w-5 h-5 motion-safe:animate-spin" /> : isPlaying ? <Pause className="w-5 h-5 fill-background" /> : <Play className="w-5 h-5 fill-background ml-0.5" />}
               </button>
               <button onClick={onNext} className="p-2.5 rounded-full bg-foreground/5 hover:bg-foreground/15 text-foreground/80 transition-all">
                 <SkipForward className="w-4 h-4" />
@@ -731,8 +732,8 @@ export function RoomDashboard({
                   <button aria-label="Previous track" onClick={onPrev} className="min-w-11 min-h-11 flex items-center justify-center p-2 rounded-full bg-foreground/5 hover:bg-foreground/15 text-foreground/80 active:scale-95 transition-all">
                     <SkipBack className="w-3.5 h-3.5" />
                   </button>
-                  <button aria-label={isPlaying ? "Pause" : "Play"} onClick={isPlaying ? onPause : onPlay} className="min-w-11 min-h-11 flex items-center justify-center p-3 rounded-full bg-foreground text-background shadow-lg hover:scale-105 active:scale-95 transition-all">
-                    {isPlaying ? <Pause className="w-4 h-4 fill-background" /> : <Play className="w-4 h-4 fill-background ml-0.5" />}
+                  <button aria-busy={audio.isBuffering} aria-label={audio.isBuffering ? "Loading audio" : isPlaying ? "Pause" : "Play"} onClick={isPlaying ? onPause : onPlay} className="min-w-11 min-h-11 flex items-center justify-center p-3 rounded-full bg-foreground text-background shadow-lg hover:scale-105 active:scale-95 transition-all">
+                    {audio.isBuffering ? <Loader2 aria-hidden="true" className="w-4 h-4 motion-safe:animate-spin" /> : isPlaying ? <Pause className="w-4 h-4 fill-background" /> : <Play className="w-4 h-4 fill-background ml-0.5" />}
                   </button>
                   <button aria-label="Next track" onClick={onNext} className="min-w-11 min-h-11 flex items-center justify-center p-2 rounded-full bg-foreground/5 hover:bg-foreground/15 text-foreground/80 active:scale-95 transition-all">
                     <SkipForward className="w-3.5 h-3.5" />

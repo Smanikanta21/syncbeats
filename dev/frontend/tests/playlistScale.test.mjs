@@ -114,7 +114,7 @@ const youtube = loadTypeScript('lib/youtube.ts');
 const identity = loadTypeScript('lib/trackIdentity.ts');
 const policy = loadTypeScript('lib/prefetchPolicy.ts');
 
-function prefetchHarness(isCurrentReady) {
+function prefetchHarness(isCurrentReady, streamCatalog = false) {
   const downloads = [];
   const resolutions = [];
   const cleanups = [];
@@ -132,6 +132,7 @@ function prefetchHarness(isCurrentReady) {
     '../lib/youtube': youtube,
     '../lib/trackIdentity': identity,
     '../lib/roomState': roomState,
+    '../lib/catalogStream': { streamCatalog },
     '../lib/prefetchPolicy': policy,
     '../lib/trackDownload': {
       resolvePlayableTrack: async track => { resolutions.push(track.id); return track.trackUrl; },
@@ -163,4 +164,12 @@ test('a 500-track queue starts no prefetch while current audio is not ready', as
   assert.equal(harness.downloads.length, 0);
   assert.equal(harness.timers.length, 1);
   harness.cleanups.forEach(cleanup => cleanup());
+});
+
+test('CDN mode never prefetches the next track even at the end of the current song', async () => {
+  const harness = prefetchHarness(true, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(harness.downloads, []);
+  assert.deepEqual(harness.resolutions, []);
+  assert.deepEqual(harness.timers, []);
 });

@@ -1,14 +1,24 @@
 # Audio delivery
 
-## Web rooms: direct CDN, temporary RAM, scheduled Web Audio
+## Web rooms stream catalog audio from the CDN
 
-The web backend stores accounts, rooms, queue metadata and history. It does not download, cache, seed or serve online song files.
+By default, the room player assigns `/api/rooms/:roomId/yt-resolve?videoId=:id` to an anonymous HTML audio element. The backend redirects it to a short-lived HTTPS provider URL. The browser requests media directly from the CDN and controls buffering and byte ranges. A fast connection can still buffer an entire song. The app does not assemble a full song Blob, decode it into an AudioBuffer or prefetch the next track in this mode.
 
-For an online song the browser requests `GET /rooms/:roomId/yt-resolve?videoId=:id&format=json`. The response is `{ "url": "https://…", "provider": "yt-dlp" | "rapidapi" }` with `Cache-Control: no-store`. The browser fetches that CDN URL with `cache: no-store` and without forwarding the SyncBeats authorization header or cookies to the CDN.
+The play/pause control shows a spinner during startup and rebuffering. On `canplay`, the client reports readiness to the room. The player uses the shared room epoch, clock offset and output latency to time playback, then reads the media element's position for drift correction. Audio passes through the existing Web Audio gain, EQ and analyser. The CDN must allow anonymous cross-origin media for that graph. An early startup error allows one link refresh within a shared 9.5-second startup budget. Retry and skip remain available after failure.
 
-The compressed audio stays in temporary device RAM. Web Audio decodes the current song into an `AudioBuffer`; only after decoding does the client report `room:clientReady`. The server then schedules all ready participants using the shared timeline. The normal web room player uses `AudioBufferSourceNode` scheduling and instantaneous buffered seeks. It does not use the experimental HTML-media streaming renderer.
+## How the resolver keeps playback responsive
 
-The compressed RAM cache holds at most two tracks and 64 MiB in total. The player owns the current decoded buffer. Only one upcoming song is prefetched as compressed data; the queue/library is never bulk-downloaded or fully decoded. Track replacement stops/disconnects the previous source and releases its decoded buffer. Closing the page releases the temporary cache; reloading requires fetching audio again.
+Set `RAPID_API_KEY` or a comma-separated `RAPID_API_KEYS` on the backend for the configured RapidAPI provider. Keep these keys out of frontend builds. Without a usable key, the resolver reports 503. Catalog playback never spawns a local extractor. The separate YouTube playlist importer is outside this path.
+
+The [resolver](../dev/syncbeats-server/src/services/catalogAudio.ts) shares one pending lookup per video across rooms and devices on the same process. Up to four distinct lookups run at once. Additional misses receive 503 with a retry hint. Each lookup has a seven-second deadline, including any processing polls. Losing the last listener cancels the lookup. Three consecutive provider failures open a 60-second cooldown.
+
+The backend retains up to 256 results in memory. Successful links last up to 30 seconds, shortened for recognized expiry timestamps. Unavailable songs and timeouts are remembered for 15 seconds. A refresh can replace a link after three seconds. HTTP responses use `Cache-Control: no-store`. Never record provider keys or signed links in logs.
+
+Use `Server-Timing` to distinguish room validation and resolution time. Compare cold misses, shared lookups and cache hits separately from CDN time to first audio byte and browser time to `canplay`. Verify that concurrent clients can use the same URL, that the CDN accepts range requests and anonymous CORS, and that no audio bytes flow through the backend.
+
+## Restoring the buffered player
+
+Set `NEXT_PUBLIC_CATALOG_PLAYBACK=buffered` in the frontend build environment and rebuild. This path requires a backend that supports `yt-resolve?videoId=:id&format=json`. It fetches audio into temporary RAM, decodes the full current track for sample-scheduled Web Audio playback and allows one upcoming track to be prefetched. The compressed audio cache is bounded to two tracks and 64 MiB. Remove the override and rebuild to resume CDN streaming.
 
 ## No persistent web audio storage
 
@@ -24,14 +34,8 @@ Native Mac storage/playback is unchanged. Native clients omit `format=json` and 
 
 The `/files/:filename`, server seed upload and server audio-prefetch handlers, audio cache utilities and audio storage mounts have been removed. This source change does not delete existing production Docker volumes. Deploy the backend resolver before the updated frontend; no deployment is part of this local change.
 
-## Timing and sourcing
+## Timing and validation
 
-Room commands still round-trip through the server. Existing NTP estimation, latency compensation, readiness, pause/resume, pitch-perfect rate 1 and crossfade seek correction remain in place. No adaptive sync parameter was changed. Sample-scheduled playback supports the below-25ms target; actual audible alignment still requires physical-device measurement.
+Media element starts and seeks depend on browser scheduling and available buffered data. Measure audible drift on physical devices before claiming the 25 ms target. The room waits up to ten seconds for slow listeners and stays paused if nobody is ready to play.
 
-Fresh CDN resolution retains the yt-dlp/RapidAPI fallback. If a Google URL rejects the browser download, the client resolves the alternate CDN once. There is no cloud audio-byte proxy fallback. This uses the music provider's CDN and does not require an additional CloudFront distribution.
-
-ByTune's progressive-streaming source research remains in [BYTUNE_STREAMING_ANALYSIS.md](./BYTUNE_STREAMING_ANALYSIS.md). The selected SyncBeats web-room method is RAM-buffered Web Audio, with native Mac storage retained.
-
-## Validation
-
-Frontend typecheck/tests, backend package tests and targeted memory/cleanup tests cover the implementation. Two isolated browser clients joined a room backed by a disposable local database, loaded CDN audio into RAM, reported readiness, played from a shared schedule, paused together, sought while paused and resumed at the shared position without another audio download. A seeded old audio DB/cache was removed while a test preference was retained. Production accounts and rooms were not used. This validates the browser/room flow, not audible alignment between different physical speakers.
+For a local check, join the same room in multiple browser clients, throttle the media response and verify that playback starts while the response is still in progress. Check that the second queued track makes no media requests until selected. Exercise pause, resume, seek, skip and a failed source. Run `npm test` and `npm run typecheck` in `dev/frontend`.

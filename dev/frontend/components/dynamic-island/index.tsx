@@ -13,6 +13,7 @@ import { expandedPanelSize, EXTENDED_ACTIVITY_HEIGHT, EXTENDED_PLAYER_HEIGHT, sh
 import Link from "next/link";
 import { useLayoutEffect, useEffect, useRef, useState, useCallback, useMemo, useReducer } from "react";
 import { useAuth } from "../../context/AuthContext";
+import { isStreamTrack } from '../../lib/catalogStream';
 import { useAudio } from "../../context/AudioContext";
 
 import { useUpload } from "../../context/UploadContext";
@@ -326,7 +327,7 @@ const tabVariants = {
 // ─────────────────────────────────────────────────────────
 
 const PlayerTab = ({
-  effectivePlaying, trackTitle, trackUrl, isReady, error, downloadProgress,
+  effectivePlaying, trackTitle, trackUrl, isReady, error, downloadProgress, loadingAudio,
   duration, onToggle, onNext, onPrev, onSeek,
   onTabChange, isRoom, roomParticipants, pendingRequestsCount, isHost, isPrivate,
   isVisible = true,
@@ -372,7 +373,7 @@ const PlayerTab = ({
             {error && showErrorDetails && (
               <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }}>
                 <div className="bg-[#FF0000]/10 border border-[#FF0000]/20 rounded-lg p-2.5 text-[11px] text-[#FF0000]/90 mt-2">
-                  <p className="font-bold mb-1">Track Transfer Failed</p>
+                  <p className="font-bold mb-1">Playback failed</p>
                   <p className="opacity-80">{error}</p>
                 </div>
               </motion.div>
@@ -389,7 +390,7 @@ const PlayerTab = ({
         </div>
       </div>
 
-      {!error && (!isReady || !isRoomReady) && (
+      {!error && (!isReady || !isRoomReady) && !(loadingAudio && isStreamTrack(trackUrl)) && (
         <SyncProgressBar activity={{
           id: 'player-preparation', status: 'active',
           label: !isReady ? 'Preparing audio' : 'Waiting for devices',
@@ -418,8 +419,8 @@ const PlayerTab = ({
           <button type="button" aria-label="Previous track" onClick={e => { e.stopPropagation(); onPrev(e); }} className="p-1 sm:p-2 rounded-full transition-colors pointer-events-auto active:scale-95">
             <SkipBack className="w-6 h-6 sm:w-7 sm:h-7 text-white" fill="currentColor" />
           </button>
-          <button type="button" aria-label={effectivePlaying ? "Pause" : "Play"} onClick={e => { e.stopPropagation(); onToggle(e); }} className="p-1 sm:p-2 rounded-full transition-colors pointer-events-auto active:scale-95">
-            {effectivePlaying
+          <button type="button" aria-busy={loadingAudio} aria-label={loadingAudio ? "Loading audio" : effectivePlaying ? "Pause" : "Play"} onClick={e => { e.stopPropagation(); onToggle(e); }} className="p-1 sm:p-2 rounded-full transition-colors pointer-events-auto active:scale-95">
+            {loadingAudio ? <Loader2 aria-hidden="true" className="w-8 h-8 sm:w-9 sm:h-9 text-white motion-safe:animate-spin" /> : effectivePlaying
               ? <Pause className="w-8 h-8 sm:w-9 sm:h-9 text-white" fill="currentColor" />
               : <Play className="w-8 h-8 sm:w-9 sm:h-9 ml-1 text-white" fill="currentColor" />}
           </button>
@@ -658,13 +659,14 @@ const RequestsTab = ({ requests, onApprove, onDeny, onBack }: {
 // ─────────────────────────────────────────────────────────
 
 const RoomPill = ({
-  effectivePlaying, trackUrl, isSyncing, hasTrack, seekIndicator, volIndicator, onTogglePlayback, showAlbumArt = true
+  effectivePlaying, trackUrl, isSyncing, loadingAudio, hasTrack, seekIndicator, volIndicator, onTogglePlayback, showAlbumArt = true
 }: {
   effectivePlaying: boolean;
   trackTitle: string;
   trackUrl: string | null;
   isRoom: boolean;
   isSyncing: boolean;
+  loadingAudio: boolean;
   hasTrack: boolean;
   seekIndicator: { amount: number; text: string } | null;
   volIndicator: { amount: number; text: string } | null;
@@ -673,7 +675,7 @@ const RoomPill = ({
 }) => {
   const thumbUrl = getTrackThumbnail(trackUrl, 'mq');
 
-  if (isSyncing) {
+  if (isSyncing && !loadingAudio) {
     // While buffering just show a subtle spinner — pill is in transit to extended anyway
     return (
       <div className="absolute inset-0 flex items-center justify-center gap-2">
@@ -682,7 +684,7 @@ const RoomPill = ({
     );
   }
 
-  if (!hasTrack) {
+  if (!hasTrack && !loadingAudio) {
     return (
       <div className="absolute inset-0 flex items-center justify-center gap-2 px-3 group">
         <Search className="w-3.5 h-3.5 text-white/50 group-hover:text-white transition-colors" />
@@ -705,9 +707,9 @@ const RoomPill = ({
         onClick={(e) => { e.stopPropagation(); onTogglePlayback(); }}
         onPointerDown={(e) => e.stopPropagation()}
         role="button"
-        aria-label={effectivePlaying ? "Pause" : "Play"}
+        aria-busy={loadingAudio} aria-label={loadingAudio ? "Loading audio" : effectivePlaying ? "Pause" : "Play"}
       >
-        {volIndicator ? (
+        {loadingAudio ? <Loader2 aria-hidden="true" className="w-4 h-4 text-white motion-safe:animate-spin" /> : volIndicator ? (
           <>
             {volIndicator.amount > 0 ? <Volume2 className="w-3.5 h-3.5 text-white" /> : <VolumeX className="w-3.5 h-3.5 text-white" />}
             <span className="text-[10px] font-black text-white tabular-nums">{volIndicator.text}</span>
@@ -772,11 +774,12 @@ const RadialNavigatorPillContent = ({
 // ─────────────────────────────────────────────────────────
 
 const RoomExtendedPill = ({
-  effectivePlaying, trackTitle, trackUrl, activity, notice,
+  effectivePlaying, trackTitle, trackUrl, activity, notice, loadingAudio,
   pendingRequestsCount, isHost, isPrivate, onRequestsClick, seekIndicator, volIndicator, onTogglePlayback,
   isStuck, onNextTrack, onRetry,
 }: {
   effectivePlaying: boolean;
+  loadingAudio: boolean;
   trackTitle: string;
   trackUrl: string | null;
   activity: IslandActivity | null;
@@ -866,9 +869,9 @@ const RoomExtendedPill = ({
           className="flex items-center justify-center gap-1 shrink-0 min-w-11 min-h-11 rounded-full cursor-pointer hover:opacity-80 transition-opacity pointer-events-auto focus-visible:outline-2 focus-visible:outline-white"
           onClick={(e) => { e.stopPropagation(); onTogglePlayback(); }}
           onPointerDown={(e) => e.stopPropagation()}
-          aria-label={effectivePlaying ? "Pause" : "Play"}
+          aria-busy={loadingAudio} aria-label={loadingAudio ? "Loading audio" : effectivePlaying ? "Pause" : "Play"}
         >
-          {volIndicator ? (
+          {loadingAudio ? <Loader2 aria-hidden="true" className="w-4 h-4 text-white motion-safe:animate-spin" /> : volIndicator ? (
             <div className="flex items-center gap-1 text-white bg-white/10 px-2 py-0.5 rounded-full">
               {volIndicator.amount > 0 ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
               <span className="text-[10px] font-black">{volIndicator.text}</span>
@@ -930,6 +933,7 @@ export function DynamicIsland() {
   const isMobile = windowWidth > 0 && windowWidth < 768;
   const isHost = hostId === user?.id;
   const hasTrack = audio.hasTrack;
+  const loadingAudio = audio.isBuffering || (incomingTrack?.status === 'active' && incomingTrack.id.startsWith('resolve:'));
   const effectivePlaying = isRoom ? isRoomPlaying : audio.isPlaying;
   const activeSocketIds = useMemo(
     () => new Set(roomParticipants.filter(p => !p.isReady && !p.isBlocked).map(p => p.socketId)),
@@ -1147,6 +1151,7 @@ export function DynamicIsland() {
         : transfer.status === 'complete' ? 'Added to queue' : prefix + transfer.title,
     });
     if (hasTrack && audio.error) return { id: 'audio:' + trackCacheKey(audio.trackUrl || ''), label: audio.error, status: 'failed', progress: null };
+    if (loadingAudio && (isStreamTrack(audio.trackUrl) || !hasTrack)) return null;
     if (hasTrack && !audio.isReady) return {
       id: 'audio:' + trackCacheKey(audio.trackUrl || ''), status: 'active',
       label: audio.downloadProgress >= 100 ? 'Preparing audio' : 'Downloading track',
@@ -1163,7 +1168,7 @@ export function DynamicIsland() {
     if (upload.activity?.roomId === roomId) return fromTransfer(upload.activity, '');
     if (incomingTrack?.roomId === roomId) return fromTransfer(incomingTrack, '');
     return null;
-  }, [isRoom, roomId, hasTrack, audio.error, audio.trackUrl, audio.isReady, audio.downloadProgress, audio.downloadIndeterminate,
+  }, [isRoom, roomId, hasTrack, loadingAudio, audio.error, audio.trackUrl, audio.isReady, audio.downloadProgress, audio.downloadIndeterminate,
       upload.activity, incomingTrack, pendingPlay, isAnyOtherDeviceBuffering, activeSocketIds, deviceSyncProgress]);
 
   useEffect(() => { dispatchIsland({ type: 'reset' }); }, [pathname]);
@@ -1635,6 +1640,7 @@ export function DynamicIsland() {
                 style={{ width: pillWidth, height: Math.min(COMPACT_HEIGHT, maxIslandHeight) }}
               >
                 <RoomPill
+                  loadingAudio={loadingAudio}
                   effectivePlaying={effectivePlaying}
                   trackTitle={audio.trackTitle}
                   trackUrl={audio.trackUrl}
@@ -1659,6 +1665,7 @@ export function DynamicIsland() {
                 style={{ width: extendedWidth, height: extendedHeight }}
               >
                 <RoomExtendedPill
+                  loadingAudio={loadingAudio}
                   effectivePlaying={effectivePlaying}
                   trackTitle={audio.trackTitle}
                   trackUrl={audio.trackUrl}
@@ -1696,6 +1703,7 @@ export function DynamicIsland() {
                     <motion.div key="player" custom={slideDir} variants={tabVariants} initial="enter" animate="center" exit="exit" transition={SPRING} className="w-full relative">
 
                       <PlayerTab
+                        loadingAudio={loadingAudio}
                         effectivePlaying={effectivePlaying}
                         trackTitle={audio.trackTitle}
                         trackUrl={audio.trackUrl}

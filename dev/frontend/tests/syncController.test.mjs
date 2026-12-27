@@ -294,3 +294,16 @@ test('future seek holds the requested position until atEpoch', () => {
   sync.getServerNow = () => 21000;
   assert.equal(sync.getExpectedPosition(), 5.2);
 });
+
+test('a buffering stream is not repeatedly sought during drift checks', () => {
+  const { sync, snapshot, audio, calls } = fixture();
+  sync.reconcile(snapshot);
+  audio.isPlaying = true;
+  audio.getTruePosition = () => 1;
+  audio.isBuffering = true;
+  sync.correctDrift();
+  assert.deepEqual(calls.start, []);
+  audio.isBuffering = false;
+  sync.correctDrift();
+  assert.deepEqual(calls.start, [10]);
+});

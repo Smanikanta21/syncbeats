@@ -22,6 +22,17 @@ export function testPlayback(): void {
   assert.equal(playbackLeadMs([{ latency: 1100, jitter: 100 }]), 1500);
   assert.equal(playbackLeadMs([{ latency: 4500, jitter: 500 }]), 2500);
   assert.equal(playbackLeadMs([{ latency: NaN, jitter: Infinity }]), 800);
+  const unavailable = roomWithTracks();
+  unavailable.play('a');
+  unavailable.setParticipantBlocked('a', true);
+  unavailable.setParticipantBlocked('b', true);
+  assert.equal(unavailable.snapshot().pendingPlay, false);
+  assert.equal(unavailable.snapshot().isPlaying, false, 'all blocked must never start a silent timeline');
+  assert.equal(unavailable.snapshot().startEpoch, null);
+  unavailable.setParticipantReady('a', true, unavailable.getTrackUrl()!);
+  unavailable.play('a');
+  assert.equal(unavailable.snapshot().isPlaying, true, 'an explicit retry can start once audio is ready');
+
   const timingRoom = roomWithTracks();
   ready(timingRoom);
   timingRoom.updateParticipantStats('a', 1100, 100);

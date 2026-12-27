@@ -12,7 +12,7 @@ import { matchToYouTubeFallback } from './MusicBridgeRoutes';
 import { YT_ID_RE, ytId } from '../utils/youtube';
 import { Server } from 'socket.io';
 import { searchVideos } from '../services/videoSearch';
-import { resolveYoutubeAudioSource } from './SearchRoutes';
+import { resolveYoutubeAudioSource } from '../services/catalogAudio';
 import { audioSourceHandler } from '../utils/audioResolve';
 import { searchLimiter, enqueueLimiter, audioResolveLimiter } from '../middleware/rateLimiter';
 
@@ -780,8 +780,7 @@ export function createRoomRoutes(roomManager: RoomManager, io: Server): Router {
     res.json({ ok: true, message: 'Room has been reset successfully.' });
   });
 
-  // Browsers request ?format=json and fetch the returned CDN URL themselves.
-  // Native clients and the old yt-proxy URL receive a CDN redirect.
+  // Native and streaming players follow the redirect. Buffered players request JSON.
   router.get(
     ['/:roomId/yt-resolve', '/:roomId/yt-proxy'],
     optionalAuth,

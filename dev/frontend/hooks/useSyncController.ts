@@ -49,6 +49,7 @@ interface AudioHandle {
   isPlaying: boolean;
   isReady: boolean;
   isScheduled?: boolean;
+  isBuffering?: boolean;
   audioUnlocked: boolean;
   getTruePosition: () => number;
   getOutputPosition?: () => number | null;
@@ -513,7 +514,7 @@ export class SyncController {
 
     // ── Need clock sync and audio ready ──
     if (this._endedGen === this._intent.gen) return;
-    if (!this._hasClockSync?.current || !audio.audioUnlocked || !audio.isReady) {
+    if (!this._hasClockSync?.current || !audio.audioUnlocked || !audio.isReady || audio.isBuffering) {
       this._cancelCrossfade();
       return;
     }

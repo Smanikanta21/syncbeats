@@ -135,6 +135,15 @@ export class Room extends EventEmitter {
 
   private _startPlayback(): void {
     if (!this.trackUrl || this.participants.size === 0) return;
+    // The timeout may release a slow straggler, but never advance an inaudible room.
+    if (![...this.participants.values()].some(p => p.isReady && !p.isBlocked)) {
+      this.pendingPlay = false;
+      if (this.readyTimeout) clearTimeout(this.readyTimeout);
+      this.readyTimeout = null;
+      this.state = PlaybackState.PAUSED;
+      this.emit('stateChanged', this.snapshot());
+      return;
+    }
     this.playbackInstanceId = randomUUID();
     this.pendingPlay = false;
     if (this.readyTimeout) {

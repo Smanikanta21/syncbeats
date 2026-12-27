@@ -72,7 +72,7 @@ The landing-page demo works without provider accounts. See the [full setup and v
 | Run the web app and backend | Node.js 24, npm, PostgreSQL with `pg_trgm`, a local `JWT_SECRET` and the two environment files above. Docker is one way to run PostgreSQL. |
 | Sign in | Configure Resend and a verified sender for email verification, or your own Google OAuth app. |
 | Search saved metadata | PostgreSQL and the Node process. A new database has no songs. The [benchmark fixture](docs/PERFORMANCE.md) works without a provider account. |
-| Play online tracks | Video metadata search and a URL resolver such as `yt-dlp` or a configured RapidAPI fallback. The browser fetches audio directly from the provider CDN. |
+| Play online tracks | Set server-side `RAPID_API_KEY` or `RAPID_API_KEYS` for the YouTube MP3 provider. Browsers [stream directly from the CDN](docs/AUDIO_DELIVERY.md). |
 | Import playlists | Configure the provider integration used by the import flow. Saved playlist search itself queries PostgreSQL. |
 | Inspect or monitor | The private database visualizer, separate telemetry database and Sentry are optional. Sentry requires your own DSN. |
 

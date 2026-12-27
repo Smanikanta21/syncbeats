@@ -120,27 +120,23 @@ The diagram shows a successful join. HTTP failure leaves the socket path availab
 
 ```mermaid
 flowchart TD
-  Current["Current online track"] --> Resolve["Resolve a lazy track ID if needed"]
-  Resolve --> Match{"Matching download already running?"}
-  Match -->|Yes| Adopt["Share the in-flight download"]
-  Match -->|No| Cache{"Reusable bytes in memory?"}
-  Cache -->|Yes| Decode["Decode current audio in Web Audio"]
-  Cache -->|No| URL["Request fresh CDN URL"]
-  URL --> Fetch["Fetch compressed bytes directly from CDN"]
-  Fetch -->|Success| Decode
-  Fetch -->|Initial yt-dlp URL rejected| Alternate["Resolve alternate CDN once"]
-  Alternate -->|Download succeeds| Decode
-  Adopt --> Decode
-  Decode --> Ready["Current track ready"]
-  Ready --> Play["Report readiness when joined"]
-  Ready --> Next{"Eligible next track?"}
-  Next -->|Yes| Delay["Estimate when to start from time left and download speed"]
-  Delay --> Prefetch["Prefetch one compressed track"]
-  Prefetch -->|Becomes current| Reuse["Reuse bytes or adopt the running job"]
-  Prefetch -->|Queue changes| Stop["Cancel obsolete speculation"]
+  Current["Current online track"] --> Resolve["Resolve lazy track ID if needed"]
+  Resolve --> Room["Check room status"]
+  Room --> Cache{"Valid URL cached?"}
+  Cache -->|No| Share{"Lookup in progress?"}
+  Share -->|Yes| Join["Join existing lookup"]
+  Share -->|No| Lookup["RapidAPI lookup with 7s deadline"]
+  Join --> Result["Shared result"]
+  Lookup --> Result
+  Result -->|Available| URL["Return 302 redirect or JSON"]
+  Result -->|Unavailable| Error["Show retry or skip"]
+  Cache -->|Yes| URL
+  URL --> CDN["Browser streams directly from CDN"]
+  CDN --> Ready["Report canplay to room"]
+  Ready --> Play["Start at shared epoch"]
 ```
 
-[The player](../dev/frontend/hooks/useAudioPlayer.ts) and [download coordinator](../dev/frontend/lib/trackDownload.ts) prioritize the current track. A track change cancels obsolete work while preserving jobs with active playback consumers. [Next-track prefetch](../dev/frontend/hooks/useTrackPrefetcher.ts) waits for the current track to be ready. Its [timing policy](../dev/frontend/lib/prefetchPolicy.ts) estimates transfer time from bytes and throughput, adds 22 seconds of preparation margin and another 8 seconds for a lazy lookup. Failed prefetch leaves foreground loading available. See [audio delivery](AUDIO_DELIVERY.md) for local file and legacy peer transfers.
+[Streaming mode](../dev/frontend/lib/catalogStream.ts) loads only the selected track. Switching tracks releases the previous media source. The [buffered option](AUDIO_DELIVERY.md) fetches the whole track into browser memory and supports next-track prefetch. The room stays paused if the readiness timer expires with no playable participant.
 
 ### Independent fetches and refreshes
 
@@ -189,8 +185,8 @@ The playlist search route reads the shared local playlist catalog, including own
 | Resolved song summaries | Per-server LRU in [catalogSearch.ts](../dev/syncbeats-server/src/services/catalogSearch.ts) | Exact trimmed terms, 30 seconds, 256 entries, 32 KiB serialized per entry. Empty results and failures are uncached. Up to 64 distinct pending lookups. |
 | Playlist results | PostgreSQL | Read on demand with counts. Renames and deletions need no cache invalidation. |
 | Interactive video search | [videoSearch.ts](../dev/syncbeats-server/src/services/videoSearch.ts) | Up to 12 distinct concurrent searches. Identical calls share work. Eight-second response deadline. The library cannot abort underlying I/O, so the slot remains occupied until settlement. |
-| Signed audio URLs | Fresh resolver response | No storage or reuse by the resolver. |
-| Compressed catalog audio | Browser RAM | Up to two tracks and 64 MiB in the reusable cache. Current decoded audio is separate. |
+| Signed audio URLs | Per-process resolver | Up to 256 entries. Positive results last up to 30 seconds, negative results 15 seconds. Four distinct lookups maximum. |
+| Compressed catalog audio in buffered mode | Browser RAM | Up to two tracks and 64 MiB in the reusable cache. Current decoded audio is separate. |
 | Live rooms | Node.js memory | Durable playback and queue checkpoints in PostgreSQL. On restart a restored track starts paused. |
 | Lyrics | Next.js lyrics handler | Requests one-hour revalidation from Next for provider results. |
 

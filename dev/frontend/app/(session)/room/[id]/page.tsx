@@ -355,6 +355,7 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
           audio={{
             isPlaying: audio.isPlaying,
             isReady: audio.isReady,
+            isBuffering: audio.isBuffering || (incomingTrack?.status === 'active' && incomingTrack.id.startsWith('resolve:')),
             hasTrack: audio.hasTrack,
             trackTitle: audio.trackTitle,
             trackArtist: audio.trackArtist,
