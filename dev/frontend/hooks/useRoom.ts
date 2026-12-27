@@ -1164,7 +1164,8 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
 
       // Local state is blocked if we should be playing but audio is not playing, or if we have a loading/playback error
       const isBlocked = !!(
-        (shouldBePlaying && audioRef.current.isReady && !audioRef.current.isPlaying) ||
+        (shouldBePlaying && (audioRef.current.outputFailed ||
+          (audioRef.current.isReady && !audioRef.current.isPlaying))) ||
         audioRef.current.error
       );
 

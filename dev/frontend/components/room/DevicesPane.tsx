@@ -239,7 +239,7 @@ function ParticipantRow({
   if (p.isMuted) {
     statusText = "Not playing on this device";
   } else if (p.isBlocked) {
-    statusText = "Blocked (Audio Unlock Required)";
+    statusText = "Playback interrupted";
   } else if (isSyncingActive) {
     statusText = `Syncing… ${syncProgress}%`;
   } else if (isBufferingActive) {

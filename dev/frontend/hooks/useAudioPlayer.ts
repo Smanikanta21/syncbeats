@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { getRestUrl } from '../lib/api';
 import { renderSchedule, scheduleArrival } from '../lib/playbackTiming';
+import { observeAudioOutput } from '../lib/audioOutputState';
 import { outputPlaybackPosition } from '../lib/audioOutputClock';
 import { getWebTorrentClient } from '../lib/webtorrent';
 import { MemoryChunkStore } from '../lib/memoryChunkStore';
@@ -30,7 +31,9 @@ export interface AudioPlayerState {
   downloadProgress: number;
   downloadIndeterminate: boolean;
   hasTrack:      boolean;       
-  audioUnlocked: boolean;       
+  audioUnlocked: boolean;
+  outputFailed: boolean;
+  mediaBlocked: boolean;
   currentTime:   number;       
   duration:      number;       
   progress:      number;       
@@ -113,6 +116,8 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   const [trackTitle,  setTrackTitle]  = useState("");
   const [trackArtist, setTrackArtist] = useState("");
   const [audioUnlocked, setAudioUnlocked] = useState(false);
+  const [outputFailed, setOutputFailed] = useState(false);
+  const [mediaBlocked, setMediaBlocked] = useState(false);
   const [error,       setError]       = useState<string | null>(null);
   const [streamPhase, setStreamPhase] = useState<StreamPhase>('connecting');
   const [retryIn, setRetryIn] = useState(0);
@@ -297,15 +302,15 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
       setupAudioGraph();
       const context = audioCtxRef.current;
       if (!context) return;
-      const handleState = () => setAudioUnlocked(context.state === 'running');
-      handleState();
-      // Safari can enter "interrupted" as well as "suspended" after a call or lock.
-      context.addEventListener('statechange', handleState);
-      return () => context.removeEventListener('statechange', handleState);
+      return observeAudioOutput(context, (running, failed) => {
+        setAudioUnlocked(running);
+        setOutputFailed(failed);
+      });
     }
   }, [setupAudioGraph]);
 
   const stopCurrentSource = useCallback(() => {
+    setMediaBlocked(false);
     cancelStreamTimer();
     if (streamingAudioElRef.current) streamingAudioElRef.current.onended = null;
     isPlayingRef.current = false;
@@ -522,9 +527,9 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   }, [trackTitle, trackArtist, trackUrl]);
 
   useEffect(() => {
-    const unlock = () => { 
-      unlockAudio();
-    };
+    // A device error needs an explicit retry, not three attempts per tap.
+    if (outputFailed || mediaBlocked) return;
+    const unlock = () => unlockAudio();
     document.addEventListener('touchstart', unlock, { passive: true });
     document.addEventListener('click', unlock, { passive: true });
     document.addEventListener('pointerdown', unlock, { passive: true });
@@ -533,7 +538,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
       document.removeEventListener('click', unlock);
       document.removeEventListener('pointerdown', unlock);
     };
-  }, [unlockAudio]);
+  }, [unlockAudio, outputFailed, mediaBlocked]);
 
   const detectOutputDevice = useCallback(async () => {
     try {
@@ -1123,20 +1128,24 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     if (!media.paused) return;
     setIsBuffering(true);
     void media.play().then(() => {
+      if (id === scheduleIdRef.current) setMediaBlocked(false);
       if (id === scheduleIdRef.current && !media.seeking && media.readyState >= 3) setIsBuffering(false);
     }).catch(err => {
       if (id !== scheduleIdRef.current || !streamReadyRef.current) return;
-      streamReadyRef.current = false;
-      setIsReady(false);
       isPlayingRef.current = false;
       activeScheduleKeyRef.current = null;
       setIsPlaying(false);
       setIsBuffering(false);
       if (err.name === 'NotAllowedError') {
-        setAudioUnlocked(false);
-        pendingScheduleRef.current = null;
+        // The media is ready. Retry play() in the next explicit gesture without
+        // requesting a new signed URL or issuing a room-wide play command.
+        setMediaBlocked(true);
+        return;
       }
-      setError(err.name === 'NotAllowedError' ? 'Tap retry to enable audio' : 'Couldn’t start audio');
+      streamReadyRef.current = false;
+      setIsReady(false);
+      setMediaBlocked(false);
+      setError('Couldn’t start audio');
     });
   }, []);
 
@@ -1520,7 +1529,8 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   const hasTrack = trackUrl !== null && trackUrl.length > 0;
 
   return {
-    isPlaying, isReady, isBuffering, streamPhase, retryIn, downloadProgress, downloadIndeterminate, hasTrack, audioUnlocked,
+    isPlaying, isReady, isBuffering, streamPhase, retryIn, downloadProgress, downloadIndeterminate, hasTrack, outputFailed, mediaBlocked,
+    audioUnlocked: audioUnlocked && !outputFailed && !mediaBlocked,
     currentTime,
     duration,
     progress: duration > 0 ? (currentTime / duration) * 100 : 0,
