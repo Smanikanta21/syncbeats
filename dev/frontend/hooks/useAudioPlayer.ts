@@ -3,10 +3,12 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { getRestUrl } from '../lib/api';
 import { renderSchedule, scheduleArrival } from '../lib/playbackTiming';
+import { observeAudioOutput } from '../lib/audioOutputState';
 import { outputPlaybackPosition } from '../lib/audioOutputClock';
 import { getWebTorrentClient } from '../lib/webtorrent';
 import { MemoryChunkStore } from '../lib/memoryChunkStore';
 import { getTrackThumbnailUrl } from '../lib/colorExtractor';
+import { attachCatalogStream, isStreamTrack, type StreamPhase } from '../lib/catalogStream';
 import { ytId } from '../lib/youtube';
 import { isSameTrack } from '../lib/trackIdentity';
 import { downloadTrack, trackDownloads } from '../lib/trackDownload';
@@ -24,10 +26,14 @@ export interface AudioPlayerState {
   isPlaying:     boolean;
   isReady:       boolean;
   isBuffering:   boolean;
+  streamPhase: StreamPhase;
+  retryIn: number;
   downloadProgress: number;
   downloadIndeterminate: boolean;
   hasTrack:      boolean;       
-  audioUnlocked: boolean;       
+  audioUnlocked: boolean;
+  outputFailed: boolean;
+  mediaBlocked: boolean;
   currentTime:   number;       
   duration:      number;       
   progress:      number;       
@@ -110,7 +116,17 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   const [trackTitle,  setTrackTitle]  = useState("");
   const [trackArtist, setTrackArtist] = useState("");
   const [audioUnlocked, setAudioUnlocked] = useState(false);
+  const [outputFailed, setOutputFailed] = useState(false);
+  const [mediaBlocked, setMediaBlocked] = useState(false);
   const [error,       setError]       = useState<string | null>(null);
+  const [streamPhase, setStreamPhase] = useState<StreamPhase>('connecting');
+  const [retryIn, setRetryIn] = useState(0);
+  const retryAt = useRef(0);
+  useEffect(() => {
+    if (!retryIn) return;
+    const timer = setTimeout(() => setRetryIn(Math.max(0, Math.ceil((retryAt.current - Date.now()) / 1000))), 1000);
+    return () => clearTimeout(timer);
+  }, [retryIn]);
   const [loadAttempt, setLoadAttempt] = useState(0);
 
   const [outputLatency, setOutputLatencyState] = useState(0);
@@ -141,6 +157,14 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   const mediaElSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const streamingAudioElRef = useRef<HTMLAudioElement | null>(null);
 
+  const scheduleIdRef = useRef(0);
+  const streamReadyRef = useRef(false);
+  const streamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelStreamTimer = useCallback(() => {
+    if (streamTimerRef.current !== null) clearTimeout(streamTimerRef.current);
+    streamTimerRef.current = null;
+  }, []);
+
   const audioBufferRef = useRef<AudioBuffer | null>(null);
   const trackUrlRef = useRef<string | null>(null);
   const fetchPromiseRef = useRef<Promise<AudioBuffer | null> | null>(null);
@@ -158,19 +182,20 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   const setPlaybackInstance = useCallback((id: string | null, startEpoch?: number) => {
     if (playbackInstanceRef.current !== id || playbackEpochRef.current !== (startEpoch ?? null)) {
       scheduleIdRef.current++;
+      cancelStreamTimer();
       pendingScheduleRef.current = null;
     }
     playbackInstanceRef.current = id;
     playbackEpochRef.current = startEpoch ?? null;
-  }, []);
+  }, [cancelStreamTimer]);
   const isReadyForTrack = useCallback((url: string | null) =>
-    !!audioBufferRef.current && isSameTrack(url, trackUrlRef.current), []);
+    (streamReadyRef.current || !!audioBufferRef.current) && isSameTrack(url, trackUrlRef.current), []);
   const unlockTimeoutRef = useRef<number | null>(null);
-  const scheduleIdRef = useRef<number>(0);
   const cancelPendingStart = useCallback(() => {
+    cancelStreamTimer();
     scheduleIdRef.current++;
     pendingScheduleRef.current = null;
-  }, []);
+  }, [cancelStreamTimer]);
   const activeFetchAbortRef = useRef<AbortController | null>(null);
   const pendingArrayBufferRef = useRef<ArrayBuffer | null>(null);
 
@@ -182,7 +207,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
       const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
       if (session) session.type = 'playback';
     } catch { /* Audio Session API is not available in every browser. */ }
-    if (streamingAudioElRef.current) {
+    if (streamingAudioElRef.current && !isStreamTrack(trackUrlRef.current)) {
       if (!streamingAudioElRef.current.src || streamingAudioElRef.current.src === "") {
         streamingAudioElRef.current.src = SILENT_MP3_URI;
         streamingAudioElRef.current.loop = true;
@@ -277,15 +302,17 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
       setupAudioGraph();
       const context = audioCtxRef.current;
       if (!context) return;
-      const handleState = () => setAudioUnlocked(context.state === 'running');
-      handleState();
-      // Safari can enter "interrupted" as well as "suspended" after a call or lock.
-      context.addEventListener('statechange', handleState);
-      return () => context.removeEventListener('statechange', handleState);
+      return observeAudioOutput(context, (running, failed) => {
+        setAudioUnlocked(running);
+        setOutputFailed(failed);
+      });
     }
   }, [setupAudioGraph]);
 
   const stopCurrentSource = useCallback(() => {
+    setMediaBlocked(false);
+    cancelStreamTimer();
+    if (streamingAudioElRef.current) streamingAudioElRef.current.onended = null;
     isPlayingRef.current = false;
     activeScheduleKeyRef.current = null;
     pendingScheduleRef.current = null;
@@ -312,13 +339,15 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
         }
       } catch (e) {}
     }
-  }, []);
+  }, [cancelStreamTimer]);
 
   const getTruePosition = useCallback(() => {
     // Use isPlayingRef (not isPlaying state) to avoid stale closure values.
     // React state is 1 render behind at the time of the pause click, which caused
     // getTruePosition to return an ~2s stale position when pausing.
     if (!isPlayingRef.current) return pauseOffsetRef.current;
+
+    if (streamReadyRef.current && streamingAudioElRef.current) return streamingAudioElRef.current.currentTime;
 
     // For WebAudio, use the same clock (audioCtx.currentTime) that scheduled playback
     if (audioCtxRef.current) {
@@ -498,9 +527,9 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   }, [trackTitle, trackArtist, trackUrl]);
 
   useEffect(() => {
-    const unlock = () => { 
-      unlockAudio();
-    };
+    // A device error needs an explicit retry, not three attempts per tap.
+    if (outputFailed || mediaBlocked) return;
+    const unlock = () => unlockAudio();
     document.addEventListener('touchstart', unlock, { passive: true });
     document.addEventListener('click', unlock, { passive: true });
     document.addEventListener('pointerdown', unlock, { passive: true });
@@ -509,7 +538,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
       document.removeEventListener('click', unlock);
       document.removeEventListener('pointerdown', unlock);
     };
-  }, [unlockAudio]);
+  }, [unlockAudio, outputFailed, mediaBlocked]);
 
   const detectOutputDevice = useCallback(async () => {
     try {
@@ -936,7 +965,47 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     }
     fetchPromiseRef.current = null;
 
-    if (isSameTrack(trackUrl, trackUrlRef.current)) void fetchAndDecode(trackUrl);
+    if (!isSameTrack(trackUrl, trackUrlRef.current)) return;
+    const videoId = ytId(trackUrl);
+    if (videoId && isStreamTrack(trackUrl)) {
+      const media = streamingAudioElRef.current;
+      if (!media || !mediaElSourceRef.current) {
+        setError('This browser could not initialise audio playback.');
+        setIsBuffering(false);
+        return;
+      }
+      const generation = loadGenerationRef.current;
+      const current = () => generation === loadGenerationRef.current;
+      const roomId = window.location.pathname.split('/').pop() || '';
+      const release = attachCatalogStream(media, getRestUrl(), roomId, videoId, {
+        phase: phase => { if (current()) setStreamPhase(phase); },
+        buffering: value => { if (current()) setIsBuffering(value); },
+        duration: seconds => { if (current()) setDuration(seconds); },
+        ready: () => {
+          if (!current()) return;
+          streamReadyRef.current = true;
+          setIsReady(true);
+        },
+        failed: (message, cooldownMs) => {
+          if (!current()) return;
+          stopCurrentSource();
+          streamReadyRef.current = false;
+          setIsReady(false);
+          setIsBuffering(false);
+          setIsPlaying(false);
+          retryAt.current = Date.now() + cooldownMs;
+          setRetryIn(Math.ceil(cooldownMs / 1000));
+          setError(message);
+        },
+      }, { refresh: loadAttempt > 0 });
+      return () => {
+        cancelStreamTimer();
+        media.onended = null;
+        streamReadyRef.current = false;
+        release();
+      };
+    }
+    void fetchAndDecode(trackUrl);
 
     return () => {
       if (activeFetchAbortRef.current) {
@@ -944,7 +1013,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
         activeFetchAbortRef.current = null;
       }
     };
-  }, [trackUrl, loadAttempt]);
+  }, [trackUrl, loadAttempt, cancelStreamTimer, stopCurrentSource]);
 
   useEffect(() => {
     if (!audioUnlocked) return;
@@ -1015,8 +1084,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     let intervalId: ReturnType<typeof setInterval> | undefined;
     const syncTime = () => {
       if (document.hidden || !audioCtxRef.current) return;
-      const elapsed = Math.max(0, audioCtxRef.current.currentTime - startTimeRef.current) * playbackRateRef.current;
-      setCurrentTime(pauseOffsetRef.current + elapsed);
+      setCurrentTime(getTruePosition());
     };
     if (isPlaying) {
       // 2Hz React tick cuts full-app re-renders in half; lyrics & progress bars read getTruePosition() at 60fps.
@@ -1027,12 +1095,62 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
       if (intervalId) clearInterval(intervalId);
       document.removeEventListener("visibilitychange", syncTime);
     };
-  }, [isPlaying]);
+  }, [isPlaying, getTruePosition]);
 
   const scheduleStartRef = useRef<((payload: any, clockOffset: number) => Promise<void>) | null>(null);
 
+  const startStream = useCallback((position: number, key: string) => {
+    const media = streamingAudioElRef.current;
+    if (!media || !streamReadyRef.current) return;
+    const id = scheduleIdRef.current;
+    const sourceUrl = trackUrlRef.current;
+    const instance = playbackInstanceRef.current;
+    const target = Math.max(0, Math.min(media.duration || Infinity, position));
+    media.onended = () => {
+      if (!media.ended || activeScheduleKeyRef.current !== key) return;
+      media.onended = null;
+      activeScheduleKeyRef.current = null;
+      isPlayingRef.current = false;
+      pauseOffsetRef.current = media.currentTime;
+      setCurrentTime(media.currentTime);
+      setIsPlaying(false);
+      setIsBuffering(false);
+      document.dispatchEvent(new CustomEvent('audioEnded', { detail: { trackUrl: sourceUrl, playbackInstanceId: instance } }));
+    };
+    // Avoid a second decoder seek for sub-frame timer jitter after pre-seeking.
+    if (Math.abs(media.currentTime - target) > 0.005) media.currentTime = target;
+    media.playbackRate = 1;
+    activeScheduleKeyRef.current = key;
+    pauseOffsetRef.current = target;
+    isPlayingRef.current = true;
+    setIsPlaying(true);
+    setCurrentTime(target);
+    if (!media.paused) return;
+    setIsBuffering(true);
+    void media.play().then(() => {
+      if (id === scheduleIdRef.current) setMediaBlocked(false);
+      if (id === scheduleIdRef.current && !media.seeking && media.readyState >= 3) setIsBuffering(false);
+    }).catch(err => {
+      if (id !== scheduleIdRef.current || !streamReadyRef.current) return;
+      isPlayingRef.current = false;
+      activeScheduleKeyRef.current = null;
+      setIsPlaying(false);
+      setIsBuffering(false);
+      if (err.name === 'NotAllowedError') {
+        // The media is ready. Retry play() in the next explicit gesture without
+        // requesting a new signed URL or issuing a room-wide play command.
+        setMediaBlocked(true);
+        return;
+      }
+      streamReadyRef.current = false;
+      setIsReady(false);
+      setMediaBlocked(false);
+      setError('Couldn’t start audio');
+    });
+  }, []);
+
   const scheduleStart = useCallback(async (payload: PlaybackSchedulePayload, clockOffset: number) => {
-    console.info('[AudioSchedule]', { ...scheduleArrival(payload, clockOffset, Date.now()), ready: !!audioBufferRef.current, contextState: audioCtxRef.current?.state ?? 'missing', visible: document.visibilityState === 'visible' });
+    console.info('[AudioSchedule]', { ...scheduleArrival(payload, clockOffset, Date.now()), ready: streamReadyRef.current || !!audioBufferRef.current, contextState: audioCtxRef.current?.state ?? 'missing', visible: document.visibilityState === 'visible' });
     const key = payload.playbackInstanceId ?? String(payload.startEpoch);
     if (isPlayingRef.current && activeScheduleKeyRef.current === key &&
         isSameTrack(trackUrlRef.current, payload.trackUrl)) return;
@@ -1048,7 +1166,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     let buffer = audioBufferRef.current;
     if (!buffer && fetchPromiseRef.current) buffer = await fetchPromiseRef.current;
     if (!stillCurrent()) return;
-    if (!buffer || !audioCtxRef.current) {
+    if ((!buffer && !streamReadyRef.current) || !audioCtxRef.current) {
       pendingScheduleRef.current = { payload, clockOffset, id };
       return;
     }
@@ -1066,6 +1184,21 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     if (!stillCurrent()) return;
     pendingScheduleRef.current = null;
     const context = audioCtxRef.current;
+    if (!buffer) {
+      const media = streamingAudioElRef.current!;
+      const latency = outputLatencyRef.current + manualLatencyRef.current;
+      const timing = () => renderSchedule(payload, Date.now() + clockOffset, 0, latency, media.duration || Infinity);
+      const { start, position } = timing();
+      // Seek while waiting for the room epoch, then account for any late timer.
+      if (start > 0 && media.currentTime !== position) media.currentTime = position;
+      const launch = () => {
+        streamTimerRef.current = null;
+        if (stillCurrent()) startStream(timing().position, key);
+      };
+      if (start > 0) streamTimerRef.current = setTimeout(launch, start * 1000);
+      else launch();
+      return;
+    }
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(gainNodeRef.current!);
@@ -1095,12 +1228,18 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     setIsPlaying(true);
     setCurrentTime(position);
     ensureBackgroundAudioSession();
-  }, [stopCurrentSource, setupAudioGraph, setPlaybackInstance, ensureBackgroundAudioSession]);
+  }, [stopCurrentSource, setupAudioGraph, setPlaybackInstance, ensureBackgroundAudioSession, startStream]);
 
   scheduleStartRef.current = scheduleStart;
 
   const playNow = useCallback((expectedPosition: number) => {
-    if (!audioCtxRef.current || !audioBufferRef.current || audioCtxRef.current.state !== 'running') return;
+    if (audioCtxRef.current?.state !== 'running') return;
+    if (streamReadyRef.current) {
+      cancelPendingStart();
+      startStream(expectedPosition, playbackInstanceRef.current ?? String(playbackEpochRef.current));
+      return;
+    }
+    if (!audioBufferRef.current) return;
     scheduleIdRef.current++;
     stopCurrentSource();
     const buffer = audioBufferRef.current;
@@ -1132,7 +1271,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     setIsPlaying(true);
     setCurrentTime(position);
     ensureBackgroundAudioSession();
-  }, [stopCurrentSource, ensureBackgroundAudioSession]);
+  }, [stopCurrentSource, ensureBackgroundAudioSession, startStream, cancelPendingStart]);
 
   const pauseAt = useCallback((position: number) => {
     scheduleIdRef.current += 1;
@@ -1142,7 +1281,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     setIsPlaying(false);
     pauseOffsetRef.current = position;
     setCurrentTime(position);
-    if (streamingAudioElRef.current) streamingAudioElRef.current.pause();
+    if (streamReadyRef.current) setIsBuffering(false);
   }, [stopCurrentSource]);
 
   const play = useCallback(() => {
@@ -1218,6 +1357,10 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   }, [mediaSessionSecond, duration]);
 
   const setPlaybackRate = useCallback((rate: number) => {
+    if (streamReadyRef.current && streamingAudioElRef.current) {
+      streamingAudioElRef.current.playbackRate = rate;
+      return;
+    }
     // 1. Commit elapsed time at the OLD rate so getTruePosition() doesn't retroactively distort past time
     if (isPlayingRef.current) {
       if (audioCtxRef.current) {
@@ -1273,11 +1416,17 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   const getVolume = useCallback(() => volumeRef.current, []);
 
   const retryTrack = useCallback(() => {
-    if (!trackUrlRef.current || audioBufferRef.current || fetchPromiseRef.current || pendingArrayBufferRef.current) return;
+    if (retryAt.current > Date.now() || !trackUrlRef.current || audioBufferRef.current || fetchPromiseRef.current || pendingArrayBufferRef.current) return;
     loadGenerationRef.current++;
     scheduleIdRef.current++;
     activeFetchAbortRef.current?.abort();
+    retryAt.current = 0;
+    setRetryIn(0);
+    setStreamPhase('connecting');
     setError(null);
+    streamReadyRef.current = false;
+    setIsReady(false);
+    setIsBuffering(true);
     setLoadAttempt(attempt => attempt + 1);
   }, []);
 
@@ -1297,17 +1446,24 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     setDownloadIndeterminate(false);
     setIsPlaying(false);
     setIsReady(false);
-    setIsBuffering(false);
+    streamReadyRef.current = false;
+    setIsBuffering(isStreamTrack(url));
+    pauseOffsetRef.current = 0;
+    setCurrentTime(0);
+    retryAt.current = 0;
+    setRetryIn(0);
+    setStreamPhase('connecting');
     setError(null);
     audioBufferRef.current = null;
     pendingArrayBufferRef.current = null;
     setDuration(0); // don't report the previous track's length while the new one loads
 
+    setLoadAttempt(0);
     trackUrlRef.current = url;
     setTrackUrl(url);
     setTrackTitle(title);
     setTrackArtist(artist);
-  }, []);
+  }, [stopCurrentSource]);
 
   const clearTrack = useCallback(() => {
     loadGenerationRef.current++;
@@ -1321,10 +1477,14 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
     setDownloadIndeterminate(false);
     setDuration(0);
     stopCurrentSource();
+    streamReadyRef.current = false;
     trackUrlRef.current = null;
     setTrackUrl(null);
     setTrackTitle("");
     setTrackArtist("");
+    retryAt.current = 0;
+    setRetryIn(0);
+    setStreamPhase('connecting');
     setError(null);
     setIsPlaying(false);
     setCurrentTime(0);
@@ -1334,7 +1494,7 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   }, [stopCurrentSource]);
 
   const prefetchTrack = useCallback((url: string) => {
-    if (!url) return;
+    if (!url || isStreamTrack(url)) return;
 
     if (url.startsWith('magnet:')) {
       getWebTorrentClient().then(async client => {
@@ -1369,7 +1529,8 @@ export function useAudioPlayer(): UseAudioPlayerReturn {
   const hasTrack = trackUrl !== null && trackUrl.length > 0;
 
   return {
-    isPlaying, isReady, isBuffering, downloadProgress, downloadIndeterminate, hasTrack, audioUnlocked,
+    isPlaying, isReady, isBuffering, streamPhase, retryIn, downloadProgress, downloadIndeterminate, hasTrack, outputFailed, mediaBlocked,
+    audioUnlocked: audioUnlocked && !outputFailed && !mediaBlocked,
     currentTime,
     duration,
     progress: duration > 0 ? (currentTime / duration) * 100 : 0,

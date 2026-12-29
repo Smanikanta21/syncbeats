@@ -10,6 +10,7 @@ import {
 import { roomsApi } from "../lib/api";
 import { getSocket } from "../lib/socket";
 import { ytId } from "../lib/youtube";
+import { streamCatalog } from '../lib/catalogStream';
 import { downloadTrack } from "../lib/trackDownload";
 import type { TrackActivity } from "../lib/types";
 
@@ -108,21 +109,22 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     }
   }, [begin, publish]);
 
-  // 2. Fetch YouTube stream from ephemeral proxy, save to Blob, and seed it via WebSockets
+  // 2. Queue the catalog reference without fetching audio in streaming mode.
   const downloadYoutubeToP2P = useCallback(async (roomId: string, videoId: string, title: string, artist?: string) => {
     const operation = begin(roomId, title);
     publish({ ...operation, indeterminate: true });
     try {
       let trackUrl = `youtube:${videoId}`;
-      try {
-        const result = await downloadTrack(trackUrl, roomId, {
-          title, priority: 'prefetch',
-          onProgress: progress => publish({ ...operation, progress: Math.min(95, progress ?? 0), indeterminate: progress == null }),
-        });
-        // Only advertise as a seeder after persistent storage actually commits.
-        if (result.cached) trackUrl = `ws-p2p:yt:${videoId}`;
-      } catch {
-        // The foreground player can still resolve/download an enqueued YouTube track.
+      if (!streamCatalog) {
+        try {
+          const result = await downloadTrack(trackUrl, roomId, {
+            title, priority: 'prefetch',
+            onProgress: progress => publish({ ...operation, progress: Math.min(95, progress ?? 0), indeterminate: progress == null }),
+          });
+          if (result.cached) trackUrl = `ws-p2p:yt:${videoId}`;
+        } catch {
+          // The foreground player can retry when the enqueued track is selected.
+        }
       }
       publish({ ...operation, trackUrl, progress: 95 });
       await roomsApi.enqueueMagnet(roomId, trackUrl, title, artist);

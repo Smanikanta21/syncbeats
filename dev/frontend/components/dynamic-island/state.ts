@@ -2,6 +2,7 @@ export type IslandView = 'pill' | 'extended' | 'expanded';
 
 export interface IslandActivity {
   id: string;
+  playback?: boolean;
   label: string;
   status: 'active' | 'complete' | 'failed' | 'cancelled';
   progress: number | null;
@@ -48,7 +49,7 @@ export function islandReducer(state: IslandModel, event: IslandEvent): IslandMod
       const activity = event.activity;
       const changed = activity?.id !== state.activity?.id || activity?.status !== state.activity?.status;
       let notice = state.notice;
-      if (activity?.status === 'active') notice = null;
+      if (activity?.playback || activity?.status === 'active' || state.activity?.playback) notice = null;
       else if (changed && !state.expanded) {
         if (activity) notice = { ...activity, id: activity.id + ':' + activity.status };
         else if (state.activity?.status === 'active') {
@@ -65,7 +66,29 @@ export function islandReducer(state: IslandModel, event: IslandEvent): IslandMod
 
 export function islandView(state: IslandModel): IslandView {
   if (state.expanded) return 'expanded';
-  if (state.activity?.status === 'active' || state.notice || state.preview || state.requests) return 'extended';
+  if (state.activity?.playback || state.activity?.status === 'active' || state.notice || state.preview || state.requests) return 'extended';
   if (!state.compact && state.playing) return 'extended';
   return 'pill';
+}
+
+/** Playback is a sequence of media events, never a percentage of a file. */
+export function playbackActivity(input: {
+  id: string;
+  error?: string | null;
+  finding: boolean;
+  streaming: boolean;
+  ready: boolean;
+  buffering: boolean;
+  phase: 'connecting' | 'buffering' | 'retrying';
+  waitingForPeers: boolean;
+  slow?: boolean;
+}): IslandActivity | null {
+  const label = input.error || (input.finding ? 'Finding stream'
+    : input.streaming && (!input.ready || input.buffering)
+      ? input.ready ? 'Rebuffering'
+        : input.phase === 'retrying' ? 'Reconnecting'
+        : input.phase === 'connecting' ? 'Finding stream' : input.slow ? 'Still buffering' : 'Buffering audio'
+      : input.streaming && input.waitingForPeers ? 'Waiting for devices' : null);
+  if (!label) return null;
+  return { id: input.id, playback: true, status: input.error ? 'failed' : 'active', progress: null, label };
 }

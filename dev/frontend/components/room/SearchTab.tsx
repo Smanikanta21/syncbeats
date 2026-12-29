@@ -4,7 +4,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { useUpload } from "../../context/UploadContext";
 import { useAsync } from "../../hooks/useAsync";
-import { roomsApi, getServerUrl, getAuthToken, youtubeApi, historyApi, accountPlaylistsApi } from "../../lib/api";
+import { ApiError, roomsApi, getServerUrl, getAuthToken, youtubeApi, historyApi, accountPlaylistsApi } from "../../lib/api";
 import { useAccountRevalidation } from '../../hooks/useAccountRevalidation';
 import { playlistSummaryForView, playlistTracksForView } from '../../lib/playlistData';
 import { motion, AnimatePresence } from "framer-motion";
@@ -29,7 +29,7 @@ interface SearchTabProps {
   onModeChange?: (mode: "youtube" | "spotify" | null) => void;
   onLoadingStateChange?: (isLoading: boolean) => void;
   isSearchOnly?: boolean;
-  onSuccess?: () => void;
+  onSuccess?: (playNow?: boolean) => void;
   onPlaylistViewChange?: (isViewing: boolean) => void;
   onImportingStateChange?: (isImporting: boolean) => void;
   onHasContentChange?: (hasContent: boolean) => void;
@@ -844,30 +844,26 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
           thumbnail: result.thumbnail,
         }, shouldPlayNow);
         setAddedSongs(prev => new Set(prev).add(result.url));
-        onSuccess?.();
+        onSuccess?.(shouldPlayNow);
         return;
       }
 
-      // Instantly stop the current playing song so the user doesn't hear it while waiting
-      if (shouldPlayNow && isPlaying) {
-        getSocket().emit("playback:pause", { roomId });
-      }
-
-      // Fast enqueue via YouTube API (~50ms)
+      // Keep the current song playing until the server accepts the new selection.
       const res = await roomsApi.enqueueYoutube(roomId, videoId, result.title);
-      setAddedSongs(prev => new Set(prev).add(result.url));
-
-      // If user selected "Play Now", trigger immediate jump to the enqueued item
-      if (shouldPlayNow && res && (res as any).item?.id) {
-        getSocket().emit("playback:jumpTo", { roomId, trackId: (res as any).item.id });
+      if (shouldPlayNow) {
+        const socket = getSocket();
+        if (!socket.connected || !res?.item?.id) {
+          setDownloadError("Song added. Select it in the queue when the room reconnects.");
+          return;
+        }
+        socket.emit("playback:jumpTo", { roomId, trackId: res.item.id });
       }
-
-      // History logging removed
-
-      onSuccess?.();
-    } catch (err: any) {
-      setDownloadError(err.message?.includes("RapidAPI") || err.message?.includes("FATAL")
-        ? "This track is age-restricted or blocked. Try another." : err.message || "Failed to load.");
+      setAddedSongs(prev => new Set(prev).add(result.url));
+      onSuccess?.(shouldPlayNow);
+    } catch (error) {
+      setDownloadError(error instanceof ApiError && error.status === 429
+        ? "Please wait a moment before adding another song."
+        : "Couldn’t add this song. Try again or choose another track.");
     } finally {
       setEnqueuing(null);
     }
@@ -1077,10 +1073,7 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
       </motion.div>
 
       {downloadError && (
-        <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }}
-          className="bg-bad-500/20 border border-bad-500/30 text-bad-200 text-xs px-3 py-2 rounded-xl mb-3 shrink-0">
-          {downloadError}
-        </motion.div>
+        <AppFeedback message={downloadError} severity="error" onDismiss={() => setDownloadError(null)} className="mb-2" />
       )}
 
       {spError && (
@@ -1198,9 +1191,6 @@ export function SearchTab({ roomId, initialMode, onBack, onResultsCountChange, o
 
             {spError && (
               <AppFeedback message={spError} severity="error" onDismiss={() => setSpError(null)} className="mb-2" />
-            )}
-            {downloadError && (
-              <AppFeedback message={downloadError} severity="error" onDismiss={() => setDownloadError(null)} className="mb-2" />
             )}
 
             {loadingPlaylists && !selectedPlaylistId && !isSearching && !importing ? (

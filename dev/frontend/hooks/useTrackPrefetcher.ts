@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from 'react';
+import { streamCatalog } from '../lib/catalogStream';
 import { ytId } from '../lib/youtube';
 import { trackCacheKey } from '../lib/trackIdentity';
 import { selectNextTrack } from '../lib/roomState';
@@ -34,7 +35,7 @@ interface Options {
 }
 
 export function useTrackPrefetcher(options: Options): PrefetchState {
-  const target = selectNextTrack(options.snapshot);
+  const target = streamCatalog ? null : selectNextTrack(options.snapshot);
   const key = target ? options.roomId + ':' + target.id + ':' + trackCacheKey(target.trackUrl) : '';
   const latest = useRef({ ...options, target });
   const [state, setState] = useState<PrefetchState & { key: string }>({ ...EMPTY, key: '' });

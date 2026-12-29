@@ -1,5 +1,25 @@
 # Search and playback performance
 
+## Measure a production connection
+
+From `dev/frontend` on Node 24, use `npm run probe:latency -- https://api.syncbeats.in`. With no URL it defaults to the local server. The [probe](../dev/frontend/tooling/probe-latency.mjs) opens one WebSocket and sends 16 sequenced clock probes. It does not join a room, change playback, use provider quota or need a staging container. Run from each network you want to compare. Keep the mixed-load benchmark below on loopback.
+
+The client calculates round trip as `(t3 − t0) − (t2 − t1)` and server clock offset as `((t1 − t0) + (t2 − t3)) / 2`. The two estimates answer different questions. An asymmetric link can bias the offset by half the difference in directional delays. Do not add a regional constant or half the RTT to the shared epoch. The server uses fresh, unblocked participants' median round trips and interquartile jitter to [choose a lead](../dev/syncbeats-server/src/core/PlaybackTiming.ts) between 800 and 2500 ms. Each client's output latency is applied once when scheduling audio.
+
+### Preview the web player against the live API
+
+For an intentional production test, stop any local Next development server in this checkout, then run `npm run preview:prod` from `dev/frontend`. Open [the loopback preview](http://127.0.0.1:3100) in a new private browser session. The local UI uses the production API for both HTTP and Socket.IO. **Account, playlist and room changes are real.** Use a test account and a dedicated room. This command requires no local database, provider keys or staging container. Exit with Ctrl+C. Normal `npm run dev` retains its local defaults. A hosted preview configured for the staging API needs a running staging backend.
+
+### Private playback test
+
+Set `SYNCBEATS_TEST_USER_ID` in the frontend's ignored `.env.local` to a single verified account's `users.id` from the target backend. Restart Next.js. For a hosted release, set the same server-only variable on the frontend deployment and redeploy. Keep it out of `NEXT_PUBLIC_*` variables and version control. Leave it blank to disable both routes.
+
+1. Open [the private test page](http://127.0.0.1:3100/test) and sign in. The Next.js server checks the session with `/auth/me` before fetching `/rooms/mine`. Other accounts and unavailable backends see the not-found page. The service worker skips these routes.
+2. Select **Run test** for eight Socket.IO clock probes. Round trip shows the median, jitter shows the interquartile range and clock offset estimates server time minus device time. These measurements do not start playback or measure CDN startup.
+3. Choose **Open player** for a dedicated room you host. Every `/test/room/<code>` request repeats the account and active host checks. The player uses the normal room and its current queue. **Anyone listening in that room hears your changes.** Existing room URLs and membership rules stay the same.
+
+For a release check, use a dedicated test room. Open three independent clients, select one track and compare the resolver's `Server-Timing` values for a miss, shared requests and cache hits. Verify that each client receives media from the CDN, reaches `canplay`, reports readiness and receives the same playback epoch. Record startup separately from RTT. Test failure responses in an isolated room with intercepted network requests. Verify physical speaker alignment separately.
+
 ## Local audit, 20 December 2026
 
 On one development Mac with Node 24.18 and PostgreSQL 16, the following times include the loopback HTTP request and JSON parsing. Each measurement used three warmups and 40 sequential requests, with nearest-rank percentiles. The comparison mounted the two Express search routers in isolation using source at `323b9a5a` and the updated working tree. Both databases had the same synthetic data, with the new trigram indexes only on the updated copy. The test excludes proxy hops, internet providers, Sentry, real user data and playback.

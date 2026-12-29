@@ -27,3 +27,9 @@ test('app shell, images and other assets retain their existing caching rules', (
   assert.equal(restored({ request: { destination: 'audio' }, url: new URL('https://cdn.invalid/audio') }), true,
     'the Workbox callback has no module closure dependencies');
 });
+
+test('private preview pages and router requests always use the network', () => {
+  assert.equal(matches('https://syncbeats.invalid/test', 'document'), true);
+  assert.equal(matches('https://syncbeats.invalid/test/room/012345?_rsc=abc'), true);
+  assert.equal(matches('https://syncbeats.invalid/testing'), false);
+});

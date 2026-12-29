@@ -223,6 +223,13 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
   }, []);
 
   const loadAndSetTrack = useCallback((trackUrl: string | null | undefined, title: string, artist = '') => {
+    // A completed or failed lazy lookup belongs only to its original selection.
+    for (const [id, entry] of incomingActivities.current) {
+      if (id.startsWith('resolve:') && entry.trackUrl !== trackUrl) {
+        incomingActivities.current.delete(id);
+        setIncomingTrack(visibleTransferActivity(incomingActivities.current));
+      }
+    }
     if (!trackUrl) {
       if (lazyLoadRef.current) incomingActivities.current.delete('resolve:' + lazyLoadRef.current.key);
       lazyLoadRef.current?.controller.abort();
@@ -1157,7 +1164,8 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
 
       // Local state is blocked if we should be playing but audio is not playing, or if we have a loading/playback error
       const isBlocked = !!(
-        (shouldBePlaying && audioRef.current.isReady && !audioRef.current.isPlaying) ||
+        (shouldBePlaying && (audioRef.current.outputFailed ||
+          (audioRef.current.isReady && !audioRef.current.isPlaying))) ||
         audioRef.current.error
       );
 
@@ -1208,6 +1216,7 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
     socket.emit(event, { roomId, ...payload });
   }, [roomId, socket]);
   const play = useCallback(() => {
+    if (audioRef.current.retryIn > 0) return;
     if (localOnlyModeRef.current) {
       const snap = snapshotRef.current;
       if (!snap) return;
@@ -1230,11 +1239,20 @@ export function useRoom({ roomId, displayName, userId, authLoading = false, conn
       return;
     }
     if (!socket.connected || !joinedRef.current) return;
-    if (audioRef.current.error) audioRef.current.retryTrack();
+    if (audioRef.current.error) {
+      audioRef.current.retryTrack();
+      // Re-enter the readiness gate before play. A blocked solo listener would
+      // otherwise cause the server to cancel playback before the retry loaded.
+      if (playOnThisDeviceRef.current) {
+        setReady(false);
+        reportedBlockedRef.current = false;
+        socket.emit('playback:blocked', { roomId, blocked: false, muted: false });
+      }
+    }
     const snap = snapshotRef.current;
     if (snap?.trackUrl?.startsWith('spotify-lazy:')) loadAndSetTrack(snap.trackUrl, getTrackTitle(snap.trackUrl, snap.queue));
     emitCommand('playback:play');
-  }, [socket, emitCommand, loadAndSetTrack, getTrackTitle, activateLocalIndex, setSnapshot, startLocalPlayback]);
+  }, [socket, roomId, setReady, emitCommand, loadAndSetTrack, getTrackTitle, activateLocalIndex, setSnapshot, startLocalPlayback]);
   const pause = useCallback(() => {
     if (localOnlyModeRef.current) {
       const pos = Math.max(0, audioRef.current.isPlaying ? audioRef.current.getTruePosition() : (snapshotRef.current?.pauseOffset ?? 0));

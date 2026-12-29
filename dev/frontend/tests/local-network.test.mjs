@@ -105,6 +105,20 @@ test('session validation sends the saved token through the website proxy with a 
   try {
     assert.equal(getRestUrl(), '/api');
     assert.equal(getServerUrl(), 'http://10.0.0.27:4000');
+    const preview = process.env.NEXT_PUBLIC_PREVIEW_PRODUCTION;
+    try {
+      process.env.NEXT_PUBLIC_PREVIEW_PRODUCTION = '1';
+      assert.equal(getServerUrl(), 'http://10.0.0.27:4000');
+      window.location.hostname = '127.0.0.1';
+      assert.equal(getServerUrl(), 'https://api.syncbeats.in');
+      assert.equal(getRestUrl(), '/api');
+      delete process.env.NEXT_PUBLIC_PREVIEW_PRODUCTION;
+      assert.equal(getServerUrl(), 'http://127.0.0.1:4000');
+    } finally {
+      window.location.hostname = '10.0.0.27';
+      if (preview === undefined) delete process.env.NEXT_PUBLIC_PREVIEW_PRODUCTION;
+      else process.env.NEXT_PUBLIC_PREVIEW_PRODUCTION = preview;
+    }
     const result = await authApi.me();
     assert.equal(requested.url, '/api/auth/me');
     assert.equal(requested.options.headers.Authorization, 'Bearer fixture-session-token');

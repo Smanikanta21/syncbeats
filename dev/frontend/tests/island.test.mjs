@@ -156,3 +156,31 @@ test('center/corner releases have a stable tie-break and a drag requires meaning
   assert.ok(!isPositionDrag({ x: 0, y: 0 }, { x: 3, y: 4 }));
   assert.ok(isPositionDrag({ x: 0, y: 0 }, { x: 8, y: 0 }));
 });
+
+test('stream stages stay visible, never claim a download and retain recovery controls', () => {
+  const { playbackActivity } = loadTypeScript('components/dynamic-island/state.ts');
+  const base = { id:'track', streaming:true, ready:false, buffering:true, phase:'connecting' };
+  let state = INITIAL_ISLAND;
+  for (const [patch,label] of [
+    [{},'Finding stream'],
+    [{phase:'buffering'},'Buffering audio'],
+    [{phase:'retrying'},'Reconnecting'],
+    [{ready:true},'Rebuffering'],
+    [{ready:true,buffering:false,waitingForPeers:true},'Waiting for devices'],
+    [{error:'Track unavailable'},'Track unavailable'],
+  ]) {
+    const value = playbackActivity({...base,...patch});
+    assert.equal(value.label,label);
+    assert.equal(value.progress,null);
+    state = reduce(state,context(value));
+    assert.equal(view(state),'extended');
+    assert.equal(state.notice,null);
+  }
+  state = reduce(reduce(state,{type:'open'}),{type:'close'});
+  assert.equal(view(state),'extended');
+  assert.equal(playbackActivity({...base,ready:true,buffering:false}),null);
+  state = reduce(state,context(null,true));
+  assert.equal(state.notice,null);
+  assert.equal(view(state),'extended');
+  assert.equal(view(reduce(state,context(null))),'pill');
+});

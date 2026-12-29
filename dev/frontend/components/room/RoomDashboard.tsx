@@ -8,7 +8,7 @@ import { useBeatScheduler } from "../../hooks/useBeatScheduler";
 import { cn } from "../../lib/utils";
 import { getTrackThumbnailUrl } from "../../lib/colorExtractor";
 import {
-  Check, Clock, Copy, Disc3, SkipBack, SkipForward, Play, Pause, Menu
+  Check, Clock, Copy, Disc3, SkipBack, SkipForward, Play, Pause, Menu, Loader2, RotateCw
 } from "lucide-react";
 import { DevicesPane } from "./DevicesPane";
 import { RoomConnectionPanel } from "./RoomConnectionPanel";
@@ -47,12 +47,14 @@ interface RoomDashboardProps {
   audio: {
     isPlaying: boolean;
     isReady: boolean;
+    isBuffering: boolean;
     hasTrack: boolean;
     trackTitle: string | null;
     trackArtist?: string | null;
     coverUrl?: string | null;
     trackUrl?: string | null;
     error?: string | null;
+    retryIn?: number;
     downloadProgress?: number;
     duration?: number;
     currentTime?: number;
@@ -361,6 +363,9 @@ export function RoomDashboard({
   const audioCoverUrl = audio.coverUrl;
   const audioTrackTitle = audio.trackTitle;
 
+  const controlLabel = audio.retryIn ? `Retry in ${audio.retryIn} seconds`
+    : audio.error ? 'Retry playback' : audio.isBuffering ? 'Loading audio' : isPlaying ? 'Pause' : 'Play';
+  const [failedCover, setFailedCover] = useState<string | null>(null);
   const currentThumbnail = currentQueueItem
     ? getTrackThumbnailUrl(currentQueueItem)
     : getTrackThumbnailUrl({ coverUrl: audioCoverUrl || undefined });
@@ -454,8 +459,8 @@ export function RoomDashboard({
               <button onClick={onPrev} className="p-2.5 rounded-full bg-foreground/5 hover:bg-foreground/15 text-foreground/80 transition-all">
                 <SkipBack className="w-4 h-4" />
               </button>
-              <button onClick={isPlaying ? onPause : onPlay} className="p-3.5 rounded-full bg-foreground text-background shadow-lg hover:scale-105 transition-all">
-                {isPlaying ? <Pause className="w-5 h-5 fill-background" /> : <Play className="w-5 h-5 fill-background ml-0.5" />}
+              <button aria-busy={audio.isBuffering} aria-label={controlLabel} disabled={!!audio.retryIn} onClick={isPlaying && !audio.error ? onPause : onPlay} className="p-3.5 rounded-full bg-foreground text-background shadow-lg hover:scale-105 transition-all">
+                {audio.retryIn ? <span className="text-xs tabular-nums">{audio.retryIn}s</span> : audio.error ? <RotateCw className="size-5" /> : audio.isBuffering ? <Loader2 aria-hidden="true" className="w-5 h-5 motion-safe:animate-spin" /> : isPlaying ? <Pause className="w-5 h-5 fill-background" /> : <Play className="w-5 h-5 fill-background ml-0.5" />}
               </button>
               <button onClick={onNext} className="p-2.5 rounded-full bg-foreground/5 hover:bg-foreground/15 text-foreground/80 transition-all">
                 <SkipForward className="w-4 h-4" />
@@ -669,7 +674,7 @@ export function RoomDashboard({
 
                 <div className="flex w-full items-center gap-3 min-w-0 relative z-10">
                   <div className="w-11 h-11 shrink-0 rounded-full overflow-hidden border border-foreground/15 bg-foreground/5">
-                    {currentThumbnail ? <img src={currentThumbnail} alt="" className="w-full h-full object-cover" /> :
+                    {currentThumbnail && failedCover !== currentThumbnail ? <img onError={() => setFailedCover(currentThumbnail)} src={currentThumbnail} alt="" className="w-full h-full object-cover" /> :
                       <Disc3 className="w-full h-full p-2 text-foreground/60" />}
                   </div>
                   <div className="min-w-0 flex-1">
@@ -731,8 +736,8 @@ export function RoomDashboard({
                   <button aria-label="Previous track" onClick={onPrev} className="min-w-11 min-h-11 flex items-center justify-center p-2 rounded-full bg-foreground/5 hover:bg-foreground/15 text-foreground/80 active:scale-95 transition-all">
                     <SkipBack className="w-3.5 h-3.5" />
                   </button>
-                  <button aria-label={isPlaying ? "Pause" : "Play"} onClick={isPlaying ? onPause : onPlay} className="min-w-11 min-h-11 flex items-center justify-center p-3 rounded-full bg-foreground text-background shadow-lg hover:scale-105 active:scale-95 transition-all">
-                    {isPlaying ? <Pause className="w-4 h-4 fill-background" /> : <Play className="w-4 h-4 fill-background ml-0.5" />}
+                  <button aria-busy={audio.isBuffering} aria-label={controlLabel} disabled={!!audio.retryIn} onClick={isPlaying && !audio.error ? onPause : onPlay} className="min-w-11 min-h-11 flex items-center justify-center p-3 rounded-full bg-foreground text-background shadow-lg hover:scale-105 active:scale-95 transition-all">
+                    {audio.retryIn ? <span className="text-xs tabular-nums">{audio.retryIn}s</span> : audio.error ? <RotateCw className="size-5" /> : audio.isBuffering ? <Loader2 aria-hidden="true" className="w-4 h-4 motion-safe:animate-spin" /> : isPlaying ? <Pause className="w-4 h-4 fill-background" /> : <Play className="w-4 h-4 fill-background ml-0.5" />}
                   </button>
                   <button aria-label="Next track" onClick={onNext} className="min-w-11 min-h-11 flex items-center justify-center p-2 rounded-full bg-foreground/5 hover:bg-foreground/15 text-foreground/80 active:scale-95 transition-all">
                     <SkipForward className="w-3.5 h-3.5" />

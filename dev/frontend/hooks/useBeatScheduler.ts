@@ -12,55 +12,39 @@ export function useBeatScheduler(trackUrl?: string | null) {
   const audioContext = useOptionalAudio();
   const { isRoomPlaying: isPlaying } = useSyncInfo();
 
-  const [cachedEvents, setCachedEvents] = useState<BeatEvent[] | null>(null);
-  const [useFallback, setUseFallback] = useState(!trackUrl);
+  // YouTube and local tracks already supply FFT data through the visualizer.
+  // A spotify-lazy placeholder contains a playlist row ID, not a Spotify ID.
+  const spotifyId = trackUrl?.match(
+    /^(?:spotify:track:|https?:\/\/open\.spotify\.com\/(?:intl-[^/]+\/)?track\/)([a-zA-Z0-9]{22})(?=[/?#&]|$)/,
+  )?.[1];
+  const [analysis, setAnalysis] = useState<{ id: string; events: BeatEvent[] } | null>(null);
+  const cachedEvents = analysis && analysis.id === spotifyId ? analysis.events : null;
   const nextEventIdx = useRef(0);
   const rafRef = useRef(0);
 
-  // 1. Fetch pre-analyzed events if trackUrl is available
   useEffect(() => {
-    if (!trackUrl) {
-      setUseFallback(true);
-      return;
-    }
+    nextEventIdx.current = 0;
+    if (!spotifyId || cachedEvents) return;
 
-    let isMounted = true;
-
+    const controller = new AbortController();
     const token = getAuthToken();
-
-    fetch(`/api/spotify/audio-analysis?trackUrl=${encodeURIComponent(trackUrl)}`, {
+    fetch(`/api/spotify/audio-analysis?spotifyId=${spotifyId}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: controller.signal,
     })
-      .then((res) => {
-        if (!res.ok) {
-          // Gracefully fallback to FFT for non-Spotify tracks or when analysis is unavailable
-          setUseFallback(true);
-          return null;
-        }
-        return res.json();
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (controller.signal.aborted || !Array.isArray(data?.events) || !data.events.length) return;
+        setAnalysis({ id: spotifyId, events: data.events });
       })
-      .then((data) => {
-        if (!isMounted || !data) return;
-        if (data.events && data.events.length > 0) {
-          setCachedEvents(data.events);
-          setUseFallback(false);
-          nextEventIdx.current = 0;
-        } else {
-          setUseFallback(true);
-        }
-      })
-      .catch(() => {
-        if (isMounted) setUseFallback(true);
-      });
+      .catch(() => { /* The live detector remains active if analysis is unavailable. */ });
 
-    return () => {
-      isMounted = false;
-    };
-  }, [trackUrl]);
+    return () => controller.abort();
+  }, [spotifyId, cachedEvents]);
 
-  // 2. Schedule and emit pre-analyzed events based on AudioContext time
+  // Schedule and emit pre-analyzed events based on AudioContext time
   useEffect(() => {
-    if (useFallback || !cachedEvents || cachedEvents.length === 0 || !audioContext?.audioCtx) {
+    if (!cachedEvents || !audioContext?.audioCtx) {
       return;
     }
 
@@ -97,8 +81,7 @@ export function useBeatScheduler(trackUrl?: string | null) {
 
     rafRef.current = requestAnimationFrame(checkAndEmit);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [useFallback, cachedEvents, isPlaying, audioContext, emitBeat]);
+  }, [cachedEvents, isPlaying, audioContext, emitBeat]);
 
-  // 3. Fallback to real-time FFT if needed
-  useRealtimeBeatDetector(useFallback);
+  useRealtimeBeatDetector(!cachedEvents);
 }

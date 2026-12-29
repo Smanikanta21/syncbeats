@@ -7,6 +7,7 @@ import dynamic from 'next/dynamic';
 import { useAmbientMode } from '../../../../hooks/useAmbientMode';
 import { useRoom } from "../../../../hooks/useRoom";
 import { roomJoinTimedOut } from "@/lib/roomJoinRetry";
+import { renderSchedule } from '@/lib/playbackTiming';
 import { useAudio } from "../../../../context/AudioContext";
 import { useAuth } from "../../../../context/AuthContext";
 import { useWakeLock } from "../../../../hooks/useWakeLock";
@@ -19,7 +20,6 @@ import { SpatialBeatNodes } from "../../../../components/room/SpatialBeatNodes";
 
 import { AppFeedback } from "../../../../components/feedback/AppFeedback";
 import { getTrackThumbnailUrl } from "../../../../lib/colorExtractor";
-import { cn } from "../../../../lib/utils";
 
 const FluidField = dynamic(() => import('../../../../components/fluid/FluidField').then(module => module.FluidField), { ssr: false });
 
@@ -212,8 +212,17 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
 
 
 
-  // Browsers require a physical click to unlock AudioContext
-  const isLocalPlayBlocked = snapshot?.isPlaying && !audio.audioUnlocked && audio.audioCtx?.state !== 'running';
+  const needsAudio = playOnThisDevice && isPlaying && !audio.audioUnlocked;
+  const enableAudio = () => {
+    audio.unlockAudio();
+    if (!audio.mediaBlocked || snapshot?.startEpoch == null ||
+        !audio.isReadyForTrack(snapshot.trackUrl)) return;
+    const fromPosition = snapshot.pauseOffset ?? 0;
+    const timing = renderSchedule({
+      atEpoch: snapshot.startEpoch + fromPosition * 1000, fromPosition,
+    }, Date.now() + clockOffset, 0, audio.outputLatency + audio.manualLatency, audio.duration || Infinity);
+    if (timing.start === 0) audio.playNow(timing.position);
+  };
 
   return (
     <main
@@ -294,18 +303,19 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
         </div>
       )}
 
-      {/* Tap to enable audio (mobile / iOS AudioContext unlock) */}
-      {isLocalPlayBlocked && (
-        <div
-          onClick={() => audio.unlockAudio()}
-          className={cn(
-            "fixed", "inset-0", "bg-background/40", "flex", "items-center",
-            "justify-center", "z-[99999]", "cursor-pointer",
-          )}
-        >
-          <div className="bg-foreground/10 backdrop-blur-md p-6 rounded-2xl text-center">
-            <p className="font-bold text-foreground tracking-wider">Tap anywhere to enable audio</p>
+      {needsAudio && (
+        <div className="fixed inset-x-4 top-1/3 z-[99999] mx-auto max-w-sm rounded-2xl border border-foreground/15 bg-background/95 p-5 text-center text-foreground shadow-xl backdrop-blur-md">
+          <div role="status">
+            <p className="font-semibold">{audio.outputFailed ? 'Audio output unavailable' : 'Enable sound on this device'}</p>
+            <p className="mt-1 text-sm text-foreground/70">
+              {audio.outputFailed
+                ? 'Check your speakers or headphones in system sound settings, then retry.'
+                : 'Your browser needs a tap to start audio. Playback will catch up with the room.'}
+            </p>
           </div>
+          <button type="button" onClick={enableAudio} className="mt-4 min-h-11 rounded-full bg-foreground px-5 text-sm font-semibold text-background">
+            {audio.outputFailed ? 'Retry audio' : 'Enable audio'}
+          </button>
         </div>
       )}
 
@@ -355,11 +365,13 @@ export default function RoomPage({ params }: { params: Promise<{ id: string }> }
           audio={{
             isPlaying: audio.isPlaying,
             isReady: audio.isReady,
+            isBuffering: audio.isBuffering || (incomingTrack?.status === 'active' && incomingTrack.id.startsWith('resolve:')),
             hasTrack: audio.hasTrack,
             trackTitle: audio.trackTitle,
             trackArtist: audio.trackArtist,
             trackUrl: audio.trackUrl,
-            error: audio.error,
+            error: audio.error || (incomingTrack?.status === 'failed' && incomingTrack.id.startsWith('resolve:') ? incomingTrack.error : null),
+            retryIn: audio.retryIn,
             downloadProgress: audio.downloadProgress,
             duration: audio.duration,
             currentTime: audio.currentTime,

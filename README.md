@@ -72,13 +72,15 @@ The landing-page demo works without provider accounts. See the [full setup and v
 | Run the web app and backend | Node.js 24, npm, PostgreSQL with `pg_trgm`, a local `JWT_SECRET` and the two environment files above. Docker is one way to run PostgreSQL. |
 | Sign in | Configure Resend and a verified sender for email verification, or your own Google OAuth app. |
 | Search saved metadata | PostgreSQL and the Node process. A new database has no songs. The [benchmark fixture](docs/PERFORMANCE.md) works without a provider account. |
-| Play online tracks | Video metadata search and a URL resolver such as `yt-dlp` or a configured RapidAPI fallback. The browser fetches audio directly from the provider CDN. |
+| Play online tracks | Set server-side `RAPID_API_KEY` or `RAPID_API_KEYS` for the YouTube MP3 provider. Browsers [stream directly from the CDN](docs/AUDIO_DELIVERY.md). |
 | Import playlists | Configure the provider integration used by the import flow. Saved playlist search itself queries PostgreSQL. |
 | Inspect or monitor | The private database visualizer, separate telemetry database and Sentry are optional. Sentry requires your own DSN. |
 
 A single Node process owns live room state. **Redis is optional** and its Socket.IO adapter only distributes broadcasts. Keep one authority per room. S3, CloudFront, a server audio cache, a separate search cluster and a standalone sync service are unnecessary for current web playback. See [system design](docs/SYSTEM_DESIGN_DIAGRAMS.md) and [audio delivery](docs/AUDIO_DELIVERY.md).
 
 ## Measure performance
+
+From `dev/frontend`, run `npm run probe:latency -- https://api.syncbeats.in` to [measure the live connection](docs/PERFORMANCE.md#measure-a-production-connection) without joining a room. Omit the URL to test localhost. For an end-to-end check, [preview the local player against production](docs/PERFORMANCE.md#preview-the-web-player-against-the-live-api) in a dedicated test room. This uses live data. To restrict the diagnostic page and its player links to one verified account, configure the [private playback test](docs/PERFORMANCE.md#private-playback-test).
 
 Saved songs appear as soon as the database responds. Search results use short-lived metadata caching and PostgreSQL trigram indexes. The [performance guide](docs/PERFORMANCE.md) includes before-and-after timings, a disposable 100,000-song fixture, a three-client network probe and instructions for reading `Server-Timing`. Report browser, devices and network conditions with results. Ping time alone cannot demonstrate speaker alignment.
 
